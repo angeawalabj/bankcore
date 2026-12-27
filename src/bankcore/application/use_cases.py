@@ -113,7 +113,7 @@ class TransferUseCase:
 
         # Step 2: execute via pipeline (Decorator stack from Day 05)
         # Its announcements wait until both accounts are saved
-        pending  = PendingAlerts(self._container.alert_system)
+        pending  = PendingAlerts(self._container.alert_system, actor=command.initiated_by)
         pipeline = self._container.build_pipeline(
             validate=True, log=False, rate_limit=False, apply_fees=False,
             alert_system=pending,
@@ -164,7 +164,7 @@ class DepositUseCase:
                 code="ACCOUNT_NOT_FOUND",
             )
 
-        pending = PendingAlerts(self._container.alert_system)
+        pending = PendingAlerts(self._container.alert_system, actor=command.initiated_by)
         service = self._container.build_transaction_service(alert_system=pending)
         result  = service.deposit(account, command.amount)
 
@@ -201,7 +201,7 @@ class WithdrawUseCase:
                 code="ACCOUNT_NOT_FOUND",
             )
 
-        pending = PendingAlerts(self._container.alert_system)
+        pending = PendingAlerts(self._container.alert_system, actor=command.initiated_by)
         service = self._container.build_transaction_service(alert_system=pending)
         result  = service.withdraw(account, command.amount)
 
@@ -259,9 +259,9 @@ class CreateAccountUseCase:
 
         # Publish account created event via alert system
         from bankcore.event_builder import EventBuilder
-        self._container.alert_system.publish(
-            EventBuilder.account_created_event(account)
-        )
+        pending = PendingAlerts(self._container.alert_system, actor=command.initiated_by)
+        pending.publish(EventBuilder.account_created_event(account))
+        pending.release()
 
         return UseCaseResult.ok(
             account_id=account.account_id,
