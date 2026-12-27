@@ -65,11 +65,14 @@ class SQLiteAccountRepository(AccountRepositoryPort):
         self._conn.execute("""
             INSERT INTO account
                 (account_id, owner_id, account_type, balance,
-                 min_possible_balance, status, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, 'ACTIVE', ?, ?)
+                 min_possible_balance, interest_rate, daily_limit,
+                 status, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?)
             ON CONFLICT(account_id) DO UPDATE SET
                 balance              = excluded.balance,
                 min_possible_balance = excluded.min_possible_balance,
+                interest_rate        = excluded.interest_rate,
+                daily_limit          = excluded.daily_limit,
                 updated_at           = excluded.updated_at
         """, (
             account.account_id,
@@ -77,6 +80,8 @@ class SQLiteAccountRepository(AccountRepositoryPort):
             account.account_type,
             account.balance,
             account.min_possible_balance,
+            getattr(account, "interest_rate", None),
+            getattr(account, "daily_limit", None),
             now, now,
         ))
 
@@ -257,7 +262,25 @@ class SQLiteAccountRepository(AccountRepositoryPort):
         # We use internal _balance to avoid triggering business logic
         account._balance = row["balance"]
 
+        self._restore_settings(account, row)
+
         return account
+
+    def _restore_settings(self, account, row: dict) -> None:
+        """
+        Put back what was agreed with this customer. Without it, the
+        account silently returns to the default settings of its type.
+        """
+        settings = {
+            "interest_rate":   row["interest_rate"],
+            "daily_limit":     row["daily_limit"],
+            # Both are what min_possible_balance means for their type
+            "min_balance":     row["min_possible_balance"],
+            "overdraft_limit": row["min_possible_balance"],
+        }
+        for name, value in settings.items():
+            if value is not None and hasattr(account, name):
+                setattr(account, name, value)
 
     def _owner_name(self, owner_id: str) -> str:
         row = self._conn.execute(

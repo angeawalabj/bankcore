@@ -56,6 +56,8 @@ CREATE TABLE IF NOT EXISTS account (
     account_type         TEXT NOT NULL CHECK (account_type IN ('current', 'savings', 'pro', 'youth')),
     balance              REAL NOT NULL DEFAULT 0.0,
     min_possible_balance REAL NOT NULL DEFAULT 0.0,
+    interest_rate        REAL,   -- NULL: this account type earns no interest
+    daily_limit          REAL,   -- NULL: this account type has no daily limit
     status               TEXT NOT NULL DEFAULT 'ACTIVE'
                              CHECK (status IN ('ACTIVE', 'FROZEN', 'CLOSED')),
     created_at           TEXT NOT NULL DEFAULT (datetime('now')),
@@ -155,12 +157,26 @@ CREATE INDEX IF NOT EXISTS idx_fee_account_id
 # Schema creation utilities
 # ---------------------------------------------------------------------------
 
+# Columns added after the first version of the account table.
+# CREATE TABLE IF NOT EXISTS never touches a table that already exists,
+# so older database files need these added explicitly.
+_ADDED_ACCOUNT_COLUMNS = {
+    "interest_rate": "REAL",
+    "daily_limit":   "REAL",
+}
+
+
 def create_schema(conn: sqlite3.Connection) -> None:
     """
     Execute the full schema DDL on the given connection.
-    Idempotent: uses IF NOT EXISTS on all CREATE statements.
+    Idempotent: uses IF NOT EXISTS on all CREATE statements, then adds
+    the columns missing from databases created by an older version.
     """
     conn.executescript(SCHEMA_SQL)
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(account)")}
+    for name, sql_type in _ADDED_ACCOUNT_COLUMNS.items():
+        if name not in existing:
+            conn.execute(f"ALTER TABLE account ADD COLUMN {name} {sql_type}")
     conn.commit()
 
 

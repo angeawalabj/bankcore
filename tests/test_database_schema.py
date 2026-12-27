@@ -19,6 +19,7 @@ import pytest
 sys.path.insert(0, "src")
 
 from bankcore.config_manager import ConfigManager
+from bankcore.account import CurrentAccount, ProAccount, SavingsAccount
 from bankcore.account_factory import AccountFactory
 from bankcore.alert_system import AlertSystem
 from bankcore.account_type_registry import AccountTypeRegistry
@@ -376,6 +377,56 @@ class TestSQLiteAccountRepository:
             (account.account_id,)
         ).fetchone()[0]
         assert rows == 2   # initial + deposit
+
+
+# ---------------------------------------------------------------------------
+# Personal settings — what was agreed with a customer survives a reload
+# ---------------------------------------------------------------------------
+
+class TestAccountSettingsSurviveReload:
+
+    @pytest.mark.parametrize("account, settings", [
+        (SavingsAccount("Alice", 500.0, interest_rate=0.05, min_balance=200.0),
+         {"interest_rate": 0.05, "min_balance": 200.0}),
+        (CurrentAccount("Bob", 500.0, daily_limit=50.0),
+         {"daily_limit": 50.0}),
+        (ProAccount("Acme", 500.0, overdraft_limit=-1_000.0, daily_limit=100.0),
+         {"overdraft_limit": -1_000.0, "daily_limit": 100.0}),
+    ], ids=["savings", "current", "pro"])
+    def test_custom_settings_are_restored(self, repo, account, settings):
+        repo.save(account)
+        found = repo.find_by_id(account.account_id)
+        assert {name: getattr(found, name) for name in settings} == settings
+
+    def test_changed_setting_is_updated(self, repo):
+        account = SavingsAccount("Alice", 500.0)
+        repo.save(account)
+        account.interest_rate = 0.04
+        repo.save(account)
+        assert repo.find_by_id(account.account_id).interest_rate == 0.04
+
+    def test_older_database_is_upgraded_without_losing_accounts(self):
+        """A file created before these columns existed must still work."""
+        conn = get_connection(":memory:")
+        create_schema(conn)
+        conn.execute("ALTER TABLE account DROP COLUMN interest_rate")
+        conn.execute("ALTER TABLE account DROP COLUMN daily_limit")
+        conn.execute("INSERT INTO owner (owner_id, full_name) VALUES ('O1', 'Alice')")
+        conn.execute(
+            "INSERT INTO account (account_id, owner_id, account_type, balance,"
+            " min_possible_balance) VALUES ('A1', 'O1', 'savings', 500, 50)"
+        )
+        conn.commit()
+
+        repo = SQLiteAccountRepository(conn)
+        old = repo.find_by_id("A1")
+        assert old.balance == 500.0
+        assert old.interest_rate == SavingsAccount.INTEREST_RATE
+
+        old.interest_rate = 0.05
+        repo.save(old)
+        assert repo.find_by_id("A1").interest_rate == 0.05
+        conn.close()
 
 
 # ---------------------------------------------------------------------------
