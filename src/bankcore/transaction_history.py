@@ -62,6 +62,13 @@ class TransactionHistory:
     def __init__(self) -> None:
         self._records: list[TransactionRecord] = []
 
+    @classmethod
+    def from_records(cls, records: list[TransactionRecord]) -> "TransactionHistory":
+        """Rebuild a history from records already stored, oldest first."""
+        history = cls()
+        history._records = list(records)
+        return history
+
     def record(
         self,
         amount: float,

@@ -429,6 +429,55 @@ class TestAccountSettingsSurviveReload:
         conn.close()
 
 
+class TestAccountPastSurvivesReload:
+
+    def test_opening_date_is_restored(self, repo):
+        from datetime import date
+        account = AccountFactory.create("current", "Alice", 500.0)
+        account.created_at = date(2020, 1, 15)
+        repo.save(account)
+        repo.save(account)
+        assert repo.find_by_id(account.account_id).created_at == date(2020, 1, 15)
+
+    def test_history_is_restored_in_order(self, repo):
+        account = AccountFactory.create("current", "Alice", 500.0)
+        account.deposit(200.0, "Salary")
+        account.withdraw(100.0, "Rent")
+        repo.save(account)
+
+        found = repo.find_by_id(account.account_id)
+        assert found.get_transactions() == account.get_transactions()
+        assert found.get_info() == account.get_info()
+
+    def test_history_continues_after_reload(self, repo):
+        account = AccountFactory.create("current", "Alice", 500.0)
+        repo.save(account)
+        found = repo.find_by_id(account.account_id)
+        found.deposit(50.0, "Gift")
+        repo.save(found)
+
+        again = repo.find_by_id(account.account_id)
+        assert [t["description"] for t in again.get_transactions()] == [
+            "Initial deposit", "Gift",
+        ]
+
+    def test_reported_history_is_newest_first_within_a_day(self, repo):
+        account = AccountFactory.create("current", "Alice", 500.0)
+        account.deposit(200.0, "Salary")
+        account.withdraw(100.0, "Rent")
+        repo.save(account)
+        history = repo.get_transaction_history(account.account_id)
+        assert [h["description"] for h in history] == [
+            "Rent", "Salary", "Initial deposit",
+        ]
+
+    def test_find_all_keeps_the_opening_order(self, repo):
+        names = ["Zoe", "Alice", "Max", "Bob"]
+        for name in names:
+            repo.save(AccountFactory.create("current", name, 10.0))
+        assert [a.owner_name for a in repo.find_all()] == names
+
+
 # ---------------------------------------------------------------------------
 # Reporting queries
 # ---------------------------------------------------------------------------

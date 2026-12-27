@@ -22,11 +22,12 @@ Design decisions:
 from __future__ import annotations
 import sqlite3
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 from typing import Optional, List
 
 from bankcore.application.ports import AccountRepositoryPort
 from bankcore.infrastructure.persistence.schema import create_schema, get_connection
+from bankcore.transaction_history import TransactionHistory, TransactionRecord
 
 
 class SQLiteAccountRepository(AccountRepositoryPort):
@@ -82,7 +83,7 @@ class SQLiteAccountRepository(AccountRepositoryPort):
             account.min_possible_balance,
             getattr(account, "interest_rate", None),
             getattr(account, "daily_limit", None),
-            now, now,
+            account.created_at.isoformat(), now,
         ))
 
         # Sync transaction history
@@ -126,7 +127,7 @@ class SQLiteAccountRepository(AccountRepositoryPort):
 
     def find_all(self) -> List[object]:
         rows = self._conn.execute(
-            "SELECT * FROM account WHERE status = 'ACTIVE' ORDER BY created_at"
+            "SELECT * FROM account WHERE status = 'ACTIVE' ORDER BY created_at, rowid"
         ).fetchall()
         return [self._reconstruct(dict(r)) for r in rows]
 
@@ -263,8 +264,29 @@ class SQLiteAccountRepository(AccountRepositoryPort):
         account._balance = row["balance"]
 
         self._restore_settings(account, row)
+        account.created_at = date.fromisoformat(row["created_at"][:10])
+        account._history = self._load_history(row["account_id"])
 
         return account
+
+    def _load_history(self, account_id: str) -> TransactionHistory:
+        """Rebuild the account's history, in the order it was written."""
+        rows = self._conn.execute("""
+            SELECT tx_id, amount, description, created_at, balance_after
+            FROM "transaction"
+            WHERE account_id = ?
+            ORDER BY rowid
+        """, (account_id,)).fetchall()
+        return TransactionHistory.from_records([
+            TransactionRecord(
+                transaction_id=row["tx_id"],
+                amount=row["amount"],
+                description=row["description"],
+                date=date.fromisoformat(row["created_at"][:10]),
+                balance_after=row["balance_after"],
+            )
+            for row in rows
+        ])
 
     def _restore_settings(self, account, row: dict) -> None:
         """
@@ -341,7 +363,7 @@ class SQLiteAccountRepository(AccountRepositoryPort):
             SELECT tx_id, amount, balance_after, description, tx_type, created_at
             FROM "transaction"
             WHERE account_id = ?
-            ORDER BY created_at DESC
+            ORDER BY created_at DESC, rowid DESC
         """, (account_id,)).fetchall()
         return [dict(r) for r in rows]
 
