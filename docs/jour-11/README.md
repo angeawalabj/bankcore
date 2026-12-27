@@ -223,6 +223,10 @@ print(envoyer_par_sms(virer_et_afficher({"solde": 10}, 50)))
 Le service des règles a parlé la langue du site web. Le client reçoit des balises
 sur son téléphone.
 
+> **Ces étages ne sont pas les couches du jour 5.** On parle aussi d'architecture « en
+> couches », mais un decorator est un manteau posé sur une opération, alors qu'un étage
+> est une partie de l'immeuble. Le [jour 12](../jour-12/README.md) compare les deux.
+
 ### À quel étage ranger mon code ?
 
 Demandez-vous ce qui pourrait le faire changer :
