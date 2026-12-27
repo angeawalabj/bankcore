@@ -156,6 +156,10 @@ class CurrentAccount(Account):
     def min_possible_balance(self) -> float:
         return 0.0   # No overdraft: balance cannot go below zero
 
+    def can_withdraw(self, amount: float) -> bool:
+        """Override: the withdrawal limit applies on top of the balance."""
+        return amount <= self.daily_limit and super().can_withdraw(amount)
+
     def withdraw(self, amount: float, description: str = "Withdrawal") -> bool:
         if amount <= 0:
             return False
