@@ -37,7 +37,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Optional, Union
+from typing import Any, Mapping, Optional, Union
 
 
 class AuditLogCorruptedError(Exception):
@@ -107,6 +107,7 @@ class AuditEntry:
       entry_hash:  SHA-256 of this entry's canonical content
       signature:   HMAC-SHA256 of entry_hash (proves key possession)
       sequence:    position in the log (1-indexed)
+      key_version: which key signed it (Day 28: keys are changed)
     """
     entry_id:   str
     timestamp:  str
@@ -118,6 +119,7 @@ class AuditEntry:
     entry_hash: str
     signature:  str
     sequence:   int
+    key_version: int = 1
 
     def __post_init__(self) -> None:
         # frozen=True protects the fields, not the inside of a dict
@@ -141,6 +143,7 @@ class AuditEntry:
             "prev_hash":  self.prev_hash,
             "entry_hash": self.entry_hash,
             "signature":  self.signature,
+            "key_version": self.key_version,
         }
 
 
@@ -164,7 +167,9 @@ class ImmutableAuditLog:
     Each entry is signed with a secret key.
 
     Args:
-        secret_key: required — a default key would be public, hence useless
+        secret_key: required — a default key would be public, hence useless.
+                    Either one key, or all its versions {1: ..., 2: ...}: the
+                    highest signs, the others only verify older entries.
         path:       optional file (one JSON entry per line), read again on
                     the next start. Without it, everything stays in memory.
 
@@ -176,10 +181,13 @@ class ImmutableAuditLog:
 
     GENESIS_HASH = "GENESIS_0000000000000000000000000000000000000000000000"
 
-    def __init__(self, secret_key: str, path: Union[str, Path, None] = None) -> None:
-        if not secret_key:
+    def __init__(self, secret_key: Union[str, Mapping[int, str]],
+                 path: Union[str, Path, None] = None) -> None:
+        versions = secret_key if isinstance(secret_key, Mapping) else {1: secret_key}
+        if not versions or not all(versions.values()):
             raise ValueError("The audit log needs a secret key.")
-        self._secret_key: bytes            = secret_key.encode("utf-8")
+        self._keys        = {number: key.encode("utf-8") for number, key in versions.items()}
+        self._key_version = max(self._keys)
         self._lock        = threading.Lock()
         self._path        = Path(path) if path else None
         self._size        = 0   # what we know the file to weigh
@@ -253,17 +261,18 @@ class ImmutableAuditLog:
                 "resource":   resource,
                 "payload":    payload,
                 "prev_hash":  self.head_hash,
+                "key_version": self._key_version,
             }
             entry_hash = AuditEntry(**content, entry_hash="", signature="").compute_hash()
             entry = AuditEntry(
-                **content, entry_hash=entry_hash, signature=self._sign(entry_hash),
+                **content, entry_hash=entry_hash, signature=self._sign(entry_hash, self._key_version),
             )
             self._write(entry)
             self._entries.append(entry)
             return entry
 
-    def _sign(self, entry_hash: str) -> str:
-        return hmac.new(self._secret_key, entry_hash.encode(), hashlib.sha256).hexdigest()
+    def _sign(self, entry_hash: str, key_version: int) -> str:
+        return hmac.new(self._keys[key_version], entry_hash.encode(), hashlib.sha256).hexdigest()
 
     # ------------------------------------------------------------------
     # Read
@@ -320,8 +329,9 @@ class ImmutableAuditLog:
 
     def _signature_matches(self, entry: AuditEntry) -> bool:
         try:
-            return hmac.compare_digest(self._sign(entry.entry_hash), entry.signature)
-        except (TypeError, AttributeError):
+            return hmac.compare_digest(
+                self._sign(entry.entry_hash, entry.key_version), entry.signature)
+        except (KeyError, TypeError, AttributeError):   # KeyError: a key we never had
             return False
 
     def verify_chain(
@@ -334,7 +344,8 @@ class ImmutableAuditLog:
           1. Each entry's content matches its own hash
           2. Each entry's prev_hash matches the previous entry's entry_hash
           3. Each entry's signature is valid
-          4. With a checkpoint: the log still contains, unchanged, all that
+          4. Once a key has been replaced, it signs nothing more
+          5. With a checkpoint: the log still contains, unchanged, all that
              the witness saw. Without it, a cut end cannot be noticed.
 
         Returns ChainVerificationResult with list of violations (empty = intact).
@@ -347,7 +358,7 @@ class ImmutableAuditLog:
             violations.append(ChainViolation(
                 sequence, violation_type, f"Entry {sequence}: {detail}"))
 
-        expected_prev = self.GENESIS_HASH
+        expected_prev, newest_key = self.GENESIS_HASH, 0
         for position, entry in enumerate(entries, start=1):
             if not self._content_matches(entry):
                 report(position, "TAMPERED_CONTENT", "content does not match its hash.")
@@ -355,6 +366,10 @@ class ImmutableAuditLog:
                 report(position, "BROKEN_CHAIN", "does not follow the previous entry.")
             if not self._signature_matches(entry):
                 report(position, "INVALID_SIGNATURE", "signature verification failed.")
+            elif entry.key_version < newest_key:   # a stolen old key?
+                report(position, "RETIRED_KEY", "signed with a key already replaced.")
+            else:
+                newest_key = entry.key_version
             expected_prev = entry.entry_hash
 
         if checkpoint and checkpoint.entry_count > 0:
@@ -381,7 +396,7 @@ class ImmutableAuditLog:
 class ChainViolation:
     sequence:       int
     violation_type: str   # TAMPERED_CONTENT, BROKEN_CHAIN, INVALID_SIGNATURE,
-                          # MISSING_ENTRIES or REWRITTEN_HISTORY
+                          # RETIRED_KEY, MISSING_ENTRIES or REWRITTEN_HISTORY
     detail:         str
 
 

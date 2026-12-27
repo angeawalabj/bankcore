@@ -138,12 +138,22 @@ services:
   rabbitmq:
     image: rabbitmq:3-management-alpine
     container_name: bankcore-rabbitmq
+    # No password, no broker. The other services do not need one to start.
+    entrypoint:
+      - sh
+      - -c
+      - |
+        if [ -z "$$RABBITMQ_DEFAULT_PASS" ]; then
+          echo "RABBITMQ_PASSWORD is missing: copy .env.example to .env and fill it in" >&2
+          exit 1
+        fi
+        exec docker-entrypoint.sh rabbitmq-server
     ports:
-      - "5672:5672"    # AMQP protocol
-      - "15672:15672"  # Management UI
+      - "127.0.0.1:5672:5672"    # AMQP protocol
+      - "127.0.0.1:15672:15672"  # Management UI
     environment:
       RABBITMQ_DEFAULT_USER: bankcore
-      RABBITMQ_DEFAULT_PASS: bankcore_secret
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-}   # see .env.example
       RABBITMQ_DEFAULT_VHOST: bankcore
     networks:
       - bankcore

@@ -19,6 +19,7 @@ in test_docker_services.py.
 """
 
 import sys
+from pathlib import Path
 import os
 import yaml
 import json
@@ -306,3 +307,18 @@ class TestDockerComposeTest:
                 assert env.get("BANKCORE_ENVIRONMENT") == "test"
             else:
                 assert any("test" in str(e) for e in env)
+
+
+class TestNoSecretInTheRepository:
+
+    def test_compose_holds_no_password(self):
+        import re
+        text = Path("docker/docker-compose.yml").read_text()
+        for name, value in re.findall(r"(\w*(?:PASS|SECRET|TOKEN|KEY)\w*):[ ]+(\S+)", text):
+            assert value.startswith("${") and value.endswith(":-}"), name
+
+    def test_example_gives_names_not_values(self):
+        lines = Path("docker/.env.example").read_text().splitlines()
+        settings = [l for l in lines if l and not l.startswith("#")]
+        assert "RABBITMQ_PASSWORD=" in settings
+        assert all(l.endswith("=") for l in settings)
