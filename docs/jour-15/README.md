@@ -359,7 +359,16 @@ print(rapport.accounts_processed, rapport.total_credited)  # 1 25.0
 print(api.get_account(numero).body["balance"])             # 1025.0
 ```
 
-Les intérêts versés par l'horloge sont aussitôt visibles depuis l'API.
+Les intérêts versés par l'horloge sont aussitôt visibles depuis l'API. Et si l'horloge sonne
+deux fois ? C'est courant : une machine redémarre, une tâche est relancée. La première version
+versait alors les intérêts annuels une seconde fois. Maintenant, chaque versement est noté avec
+son année, en même temps que le solde :
+
+```python
+rapport = InterestScheduler(service, archives).run()
+print(rapport.accounts_processed, rapport.accounts_skipped)  # 0 1
+print(api.get_account(numero).body["balance"])               # 1025.0
+```
 
 **La porte des tests.** [TestDriver](../../src/bankcore/presentation/test_driver.py)
 permet d'écrire un scénario avec des prénoms :
@@ -399,8 +408,6 @@ print(api.deposit(numero, {"amount": "nan"}).status_code)  # 422
 - **L'horloge a une clé des archives.** Pour trouver les comptes épargne,
   `InterestScheduler` interroge le Repository lui-même au lieu de le demander à la banque.
   Une porte d'entrée ne devrait pas connaître la réserve.
-- **L'horloge n'a pas de mémoire.** Lancez-la deux fois dans la même journée, et les
-  intérêts annuels sont versés deux fois.
 - **Une prise n'est pas branchée.** `NotificationPort`, prévu pour prévenir les clients,
   n'a encore aucun adapter.
 

@@ -486,12 +486,38 @@ touche pas à une table existante. BankCore leur ajoute donc les colonnes manqua
 La leçon tient en un geste : **enregistrez, relisez, comparez**. C'est ce que font
 désormais les tests.
 
+### Les deux Alice Martin
+
+La table `owner` avait bien une clé, mais le programme retrouvait les propriétaires par leur
+**nom**. Nos deux Alice Martin partageaient donc la même fiche. Désormais, chaque client a son
+numéro. Pour ouvrir un second compte à la même personne, il faut le présenter :
+
+```python
+from bankcore.application.commands import CreateAccountCommand
+from bankcore.application.use_cases import BankApplicationService
+from bankcore.container import BankContainer
+
+banque = BankApplicationService(BankContainer.build_for_testing())
+
+
+def ouvrir(nom, numero_client=None):
+    commande = CreateAccountCommand(nom, "current", 100.0, "guichet", owner_id=numero_client)
+    return banque.create_account(commande).data["owner_id"]
+
+
+alice = ouvrir("Alice Martin")
+print(ouvrir("Alice Martin") == alice)         # False : une autre Alice
+print(ouvrir("Alice Martin", alice) == alice)  # True : la même, avec un second compte
+```
+
+Un nom sert à parler à quelqu'un. Il ne sert pas à le reconnaître.
+
 ### Ce qu'il reste à améliorer
 
-- **Les homonymes.** La table `owner` a bien une clé, mais le programme retrouve encore
-  les propriétaires par leur nom. Nos deux Alice Martin y partageraient la même fiche.
 - **Deux tables en attente.** `transfer` et `fee_record` sont prêtes, mais aucun
   programme ne les remplit encore.
+- **Les anciens homonymes.** Deux clients déjà confondus dans une base existante le restent : aucun
+  programme ne peut deviner lequel possédait quel compte.
 - **Les montants à virgule.** Pour un ordinateur, `0.1 + 0.2` donne
   `0.30000000000000004`. Beaucoup de systèmes financiers comptent donc en centimes
   entiers. BankCore utilise des nombres à virgule pour rester lisible.
