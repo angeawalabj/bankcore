@@ -250,22 +250,21 @@ reponse = virer(100)
 numero = reponse.headers["X-Trace-ID"]
 recit = assemble(numero, service.observer.tracer, comptes.tracer)
 
-print(recit.span_count())  # 5
+print(recit.span_count())  # 4
 print(recit.tree())
 # transaction-service | POST /transfers
 #    account-service | GET account-service/accounts/…
-#    account-service | GET account-service/accounts/…
-#    account-service | PATCH account-service/accounts/…/balance
-#    account-service | PATCH account-service/accounts/…/balance
+#    account-service | POST account-service/accounts/…/movements
+#    account-service | POST account-service/accounts/…/movements
 ```
 
 La réponse porte le numéro de la demande. Si Alice le recopie dans son message, vous retrouvez son
 virement dans les journaux des deux services.
 
-### Un récit déchiré en quatre
+### Un récit déchiré
 
 Ce bel arbre n'a pas toujours existé. Chaque appel ouvrait sa propre trace, avec son propre numéro :
-quatre morceaux de papier pour un seul virement, et rien pour les recoller. Tout était mesuré, et
+autant de morceaux de papier que d'appels, pour un seul virement, et rien pour les recoller. Tout était mesuré, et
 rien n'était lié.
 
 Il a suffi d'une règle : une étape qui commence **pendant** une autre reprend son numéro, et une

@@ -272,12 +272,13 @@ comptes.reset_stats()
 reponse = virements.post(
     "/transfers", {"from_account_id": alice, "to_account_id": bob, "amount": 100}
 )
-print(reponse.status_code, comptes.call_count)  # 200 4
+print(reponse.status_code, comptes.call_count)  # 200 3
 ```
 
 `ServiceRegistry` est l'annuaire : on y demande un service par son nom, sans connaître son
-adresse. Et le dernier chiffre confirme notre remarque sur la coupure : **quatre messages
-pour un seul virement**. Deux pour lire les comptes, deux pour les modifier.
+adresse. Et le dernier chiffre confirme notre remarque sur la coupure : **trois messages
+pour un seul virement**. Un pour vérifier que Bob peut recevoir l'argent, un pour débiter Alice,
+un pour créditer Bob.
 
 ### Les règles perdues dans le déménagement
 
@@ -303,14 +304,18 @@ print(reponse.status_code, reponse.body["error"])
 
 Quand vous coupez un programme, faites la liste de ses refus. Ce sont eux que l'on oublie.
 
-### Ce qu'il reste à améliorer
+### Les virements qui s'effaçaient
 
-- **On dicte encore le solde.** Le service des virements calcule le nouveau solde et
-  l'envoie tout fait. Deux opérations simultanées peuvent donc s'effacer, comme dans notre
-  exemple.
-- **La même règle vit à deux endroits.** Le service des virements vérifie lui-même le solde
-  et le plafond. S'il demandait « débite 100 € », le service des comptes s'en chargerait
-  seul.
+Les premières versions de ces services tombaient dans le piège de notre exemple. Celui des
+virements calculait le nouveau solde et l'envoyait tout fait : « le compte d'Alice contient
+400 € ». Deux opérations simultanées s'effaçaient.
+
+Il demande maintenant un **mouvement** : « débitez 100 € ». Le service des comptes est seul à
+connaître le solde, et seul à appliquer ses règles : découvert, plafond, compte fermé. Elles ne
+vivent plus qu'à un endroit.
+
+Reste une question. Que se passe-t-il si le débit réussit, puis que le crédit échoue ? Le
+[jour 23](../jour-23/README.md) lui est consacré.
 
 ---
 
