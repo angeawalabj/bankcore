@@ -6,29 +6,31 @@ Separates the write path (Commands) from the read path (Queries).
 Write path: Command → CommandHandler → EventStore (J21)
 Read path:  Query → QueryHandler → ReadModel (in-memory projection)
 
-Key property: ReadModels are updated asynchronously from EventStore.
-This enables independent scaling and optimization of reads vs writes.
+Key property: ReadModels are only a consequence of the EventStore. They
+catch up with it after each command (in a real system: a little later, in
+another process) and can be thrown away and rebuilt at any time.
 
 Connection to previous days:
   - J21 (EventStore): commands append events, read models project them
-  - J18 (MessageBus): events are published to update read models
   - J11 (Commands): same Command pattern, now routed through CQRS handlers
-  - J14 (Specifications): queries use specs for filtering
 """
 
 from __future__ import annotations
+import logging
+import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Optional
 
-from bankcore.domain.event_sourcing.event_store import InProcessEventStore
+from bankcore.domain.event_sourcing.event_store import ConcurrencyError, InProcessEventStore
 from bankcore.domain.event_sourcing.aggregate import AccountAggregate
 from bankcore.domain.domain_events import (
     AccountOpened, MoneyDeposited, MoneyWithdrawn,
-    MoneyTransferred, InterestApplied,
+    MoneyTransferred, InterestApplied, FeeCharged,
 )
-from bankcore.domain.value_objects import AccountId, Money
+
+logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -213,6 +215,7 @@ class ReadModelStore:
         self._balances:   dict[str, BalanceReadModel]             = {}
         self._summaries:  dict[str, AccountSummaryReadModel]      = {}
         self._histories:  dict[str, TransactionHistoryReadModel]  = {}
+        self._versions:   dict[str, int]                          = {}   # last event seen
 
     # Writes (called by ProjectionUpdater)
     def update_balance(self, model: BalanceReadModel) -> None:
@@ -225,6 +228,23 @@ class ReadModelStore:
         if account_id not in self._histories:
             self._histories[account_id] = TransactionHistoryReadModel(account_id)
         self._histories[account_id].add(record)
+
+    def set_version(self, account_id: str, version: int) -> None:
+        self._versions[account_id] = version
+        if account_id in self._balances:
+            self._balances[account_id].version = version
+        if account_id in self._summaries:
+            self._summaries[account_id].version = version
+
+    def version_of(self, account_id: str) -> int:
+        return self._versions.get(account_id, 0)
+
+    def replace_with(self, other: "ReadModelStore") -> None:
+        """Take over freshly rebuilt models, all at once."""
+        self._balances  = other._balances
+        self._summaries = other._summaries
+        self._histories = other._histories
+        self._versions  = other._versions
 
     # Reads (called by QueryHandler)
     def get_balance(self, account_id: str) -> Optional[BalanceReadModel]:
@@ -249,17 +269,49 @@ class ReadModelStore:
 
 class ProjectionUpdater:
     """
-    Listens to events and updates Read Models.
-    In production: runs in a separate process, consuming from MessageBus.
-    Here: called synchronously after each command for simplicity.
+    Follows the journal and updates Read Models.
+    In production: runs in a separate process.
+    Here: called right after each command for simplicity.
     """
 
     def __init__(self, store: ReadModelStore) -> None:
         self._store = store
+        self._lock  = threading.Lock()
+
+    def catch_up(self, journal: InProcessEventStore, account_id: str) -> None:
+        """
+        Read what the journal says since the last event seen. Whatever was
+        missed, repeated or late, the read models end up right.
+        """
+        with self._lock:
+            known = self._store.version_of(account_id)
+            for stored in journal.get_events(account_id, from_version=known):
+                self.apply(stored.event, stored.aggregate_version)
+
+    def rebuild(self, journal: InProcessEventStore) -> None:
+        """Forget everything and tell the whole story again."""
+        with self._lock:
+            fresh = ReadModelStore()
+            updater = ProjectionUpdater(fresh)
+            for stored in journal.all_events():
+                updater.apply(stored.event, stored.aggregate_version)
+            self._store.replace_with(fresh)
 
     def apply(self, event, version: int) -> None:
-        """Apply a domain event to all relevant read models."""
+        """
+        Apply a domain event to all relevant read models. An event already
+        seen is ignored; a missing one is an error, never a guess.
+        """
         agg_id = str(event.aggregate_id)
+        known  = self._store.version_of(agg_id)
+        if version <= known:
+            return
+        if version != known + 1:
+            raise LookupError(f"{agg_id}: event {known + 1} is missing, got {version}.")
+        self._project(event, version, agg_id)
+        self._store.set_version(agg_id, version)
+
+    def _project(self, event, version: int, agg_id: str) -> None:
 
         if isinstance(event, AccountOpened):
             balance = event.initial_deposit.amount
@@ -286,7 +338,7 @@ class ProjectionUpdater:
             ))
 
         elif isinstance(event, (MoneyDeposited, MoneyWithdrawn,
-                                MoneyTransferred, InterestApplied)):
+                                MoneyTransferred, InterestApplied, FeeCharged)):
             self._update_financial(event, version, agg_id)
 
     def _update_financial(self, event, version: int, agg_id: str) -> None:
@@ -310,6 +362,10 @@ class ProjectionUpdater:
             delta = event.interest_amount.amount
             desc  = f"Interest {event.rate * 100:.2f}%"
             etype = "Interest"
+        elif isinstance(event, FeeCharged):
+            delta = -event.fee_amount.amount
+            desc  = f"Fee ({event.fee_type})"
+            etype = "Fee"
         else:
             return
 
@@ -342,7 +398,12 @@ class AccountCommandHandler:
     """
     Handles all account write commands.
     Loads aggregate from EventStore, applies command, persists new events.
+
+    If someone else wrote to the account in the meantime, the command is
+    started again from the new state: the rules are checked again too.
     """
+
+    MAX_ATTEMPTS = 5
 
     def __init__(
         self,
@@ -354,21 +415,31 @@ class AccountCommandHandler:
 
     def handle(self, command: Command) -> CommandResult:
         try:
-            if isinstance(command, OpenAccountCommand):
-                return self._open(command)
-            if isinstance(command, DepositCommand):
-                return self._deposit(command)
-            if isinstance(command, WithdrawCommand):
-                return self._withdraw(command)
-            if isinstance(command, TransferCommand):
-                return self._transfer(command)
-            if isinstance(command, ApplyInterestCommand):
-                return self._apply_interest(command)
-            return CommandResult.fail(f"Unknown command: {command.command_type}")
+            for _ in range(self.MAX_ATTEMPTS):
+                try:
+                    return self._dispatch(command)
+                except ConcurrencyError:
+                    continue
+            return CommandResult.fail("The account is busy, please try again.")
         except Exception as e:
             return CommandResult.fail(str(e))
 
+    def _dispatch(self, command: Command) -> CommandResult:
+        if isinstance(command, OpenAccountCommand):
+            return self._open(command)
+        if isinstance(command, DepositCommand):
+            return self._deposit(command)
+        if isinstance(command, WithdrawCommand):
+            return self._withdraw(command)
+        if isinstance(command, TransferCommand):
+            return self._transfer(command)
+        if isinstance(command, ApplyInterestCommand):
+            return self._apply_interest(command)
+        return CommandResult.fail(f"Unknown command: {command.command_type}")
+
     def _open(self, cmd: OpenAccountCommand) -> CommandResult:
+        if self._store.get_version(cmd.account_id) > 0:
+            return CommandResult.fail(f"Account {cmd.account_id} already exists.")
         account = AccountAggregate()
         account.open(
             cmd.account_id, cmd.owner_name, cmd.account_type,
@@ -395,6 +466,8 @@ class AccountCommandHandler:
         return self._persist(account)
 
     def _transfer(self, cmd: TransferCommand) -> CommandResult:
+        if cmd.from_account_id == cmd.to_account_id:
+            return CommandResult.fail("Source and destination accounts must differ.")
         from_acc = self._load(cmd.from_account_id)
         to_acc   = self._load(cmd.to_account_id)
         if from_acc is None:
@@ -405,20 +478,7 @@ class AccountCommandHandler:
         from_acc.transfer_out(cmd.amount, cmd.to_account_id)
         to_acc.deposit(cmd.amount, f"Transfer from {cmd.from_account_id}")
 
-        # Persist both atomically (append_all)
-        events_from = from_acc.pop_pending_events()
-        events_to   = to_acc.pop_pending_events()
-        for event in events_from:
-            stored = self._store.append(event)
-            self._updater.apply(event, stored.aggregate_version)
-        for event in events_to:
-            stored = self._store.append(event)
-            self._updater.apply(event, stored.aggregate_version)
-
-        return CommandResult.ok(
-            cmd.from_account_id,
-            self._store.get_version(cmd.from_account_id),
-        )
+        return self._persist(from_acc, to_acc)   # both, or neither
 
     def _apply_interest(self, cmd: ApplyInterestCommand) -> CommandResult:
         account = self._load(cmd.account_id)
@@ -436,15 +496,21 @@ class AccountCommandHandler:
             return None
         return AccountAggregate.from_events(events)
 
-    def _persist(self, account: AccountAggregate) -> CommandResult:
-        events = account.pop_pending_events()
-        for event in events:
-            stored = self._store.append(event)
-            self._updater.apply(event, stored.aggregate_version)
-        return CommandResult.ok(
-            account.account_id,
-            self._store.get_version(account.account_id),
+    def _persist(self, *accounts: AccountAggregate) -> CommandResult:
+        """Write the events of all these accounts in one block."""
+        self._store.append_all(
+            [event for account in accounts for event in account.pop_pending_events()],
+            expected_version={a.account_id: a.version for a in accounts},
         )
+        for account in accounts:
+            try:
+                self._updater.catch_up(self._store, account.account_id)
+            except Exception:
+                # The money has moved: a late screen must not say otherwise.
+                # The next event on this account will catch up.
+                logger.exception("Read models of %s are late", account.account_id)
+        account_id = accounts[0].account_id
+        return CommandResult.ok(account_id, self._store.get_version(account_id))
 
 
 # ---------------------------------------------------------------------------
@@ -551,6 +617,10 @@ class CQRSFacade:
 
     def handle_query(self, query: Query) -> Any:
         return self._queries.handle(query)
+
+    def rebuild_read_models(self) -> None:
+        """Recompute every read model from the journal."""
+        self._updater.rebuild(self._event_store)
 
     @property
     def event_store(self) -> InProcessEventStore:

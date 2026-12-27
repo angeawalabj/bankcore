@@ -183,13 +183,13 @@ class InProcessEventStore:
     def append_all(
         self,
         events: list[DomainEvent],
-        expected_version: Optional[int] = None,
+        expected_version: int | dict[str, int] | None = None,
     ) -> list[StoredEvent]:
         """
         Append multiple events: all of them, or none.
 
         expected_version: the version each account concerned must have
-        before this batch.
+        before this batch — one number for all, or one per account.
         """
         with self._lock:
             # First check everything and prepare everything...
@@ -199,10 +199,14 @@ class InProcessEventStore:
                 agg_id = str(event.aggregate_id)
                 if agg_id not in versions:
                     current = self._versions.get(agg_id, 0)
-                    if expected_version is not None and current != expected_version:
+                    expected = (
+                        expected_version[agg_id] if isinstance(expected_version, dict)
+                        else expected_version
+                    )
+                    if expected is not None and current != expected:
                         raise ConcurrencyError(
                             f"Aggregate {agg_id} is at version {current}, "
-                            f"expected {expected_version}. Reload and retry."
+                            f"expected {expected}. Reload and retry."
                         )
                     versions[agg_id] = current
                 versions[agg_id] += 1
