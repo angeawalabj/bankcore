@@ -589,7 +589,7 @@ class TestMetricsPort:
         app.transfer(TransferCommand(alice, "GHOST", 100.0, "t"))
 
         assert spy.counted == [
-            "deposits_total", "transfers_total", "transfers_failed_total",
+            "deposits_total", "transfers_total", "transfers_refused_total",
         ]
         assert spy.observed == ["transfer_latency_ms", "transfer_amount_eur"]
         assert MetricsRegistry.get_instance().snapshot() == before

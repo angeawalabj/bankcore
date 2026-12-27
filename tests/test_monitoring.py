@@ -540,3 +540,126 @@ class TestHealthChecker:
                    .add_check("cache", CacheHealthCheck(InMemoryCache())))
         report  = checker.check()
         assert len(report.checks) == 2
+
+
+# ---------------------------------------------------------------------------
+# One request, one story
+# ---------------------------------------------------------------------------
+
+import time
+
+from bankcore.infrastructure.monitoring.tracer import assemble
+from bankcore.services.account_service.service import AccountService
+from bankcore.services.shared.service_client import (
+    ServiceClient, ServiceRequest, ServiceResponse,
+)
+from bankcore.services.transaction_service.service import TransactionMicroservice
+
+
+class TestStoryHoldsTogether:
+
+    def test_nested_span_joins_the_active_trace(self):
+        tracer = Tracer("svc")
+        with tracer.start_span("parent") as parent:
+            with tracer.start_span("child") as child:
+                pass
+        assert child.trace_id == parent.trace_id
+        assert tracer.trace_count() == 1
+
+    def test_next_request_starts_a_new_trace(self):
+        tracer = Tracer("svc")
+        with tracer.start_span("first"): pass
+        with tracer.start_span("second"): pass
+        assert tracer.trace_count() == 2
+
+    def test_total_duration_does_not_count_a_step_twice(self):
+        tracer = Tracer("svc")
+        with tracer.start_span("parent") as parent:
+            with tracer.start_span("child"):
+                time.sleep(0.02)
+        total = tracer.get_trace(parent.trace_id).total_duration_ms
+        assert total == pytest.approx(parent.duration_ms)
+
+    def test_only_recent_traces_are_kept(self):
+        tracer = Tracer("svc", max_traces=3)
+        for n in range(5):
+            with tracer.start_span(f"op-{n}"): pass
+        assert [t.root_span.operation for t in tracer.all_traces()] == ["op-2", "op-3", "op-4"]
+
+
+class TestHistogramMemory:
+
+    def test_percentile_is_a_value_not_exceeded_by_p_percent(self):
+        h = Histogram("latency")
+        for v in range(1, 101):
+            h.observe(v)
+        assert (h.percentile(50), h.percentile(95), h.percentile(100)) == (50, 95, 100)
+
+    def test_old_values_are_forgotten_but_still_counted(self):
+        h = Histogram("latency", buckets=[10], max_values=2)
+        for v in (1, 2, 30):
+            h.observe(v)
+        assert (h.count, h.sum, h.bucket_counts()) == (3, 33, {10: 2})
+        assert h.percentile(1) == 2
+
+
+class TestErrorRate:
+
+    def test_refusals_are_attempts_not_breakdowns(self):
+        registry = MetricsRegistry()
+        registry.counter("transfers_total").inc(4)
+        registry.counter("transfers_refused_total").inc(5)
+        registry.counter("transfers_failed_total").inc(1)
+        details = MetricsHealthCheck(registry).check().details
+        assert details["error_rate"] == 0.1
+        assert details["attempts"] == 10
+
+
+class TestServicesNoteTheirRequests:
+
+    @pytest.fixture
+    def bank(self):
+        accounts = AccountService()
+        client = ServiceClient("account-service", accounts.handle)
+        ids = [
+            client.post("/accounts", {"owner_name": n, "initial_deposit": 500}).body["account_id"]
+            for n in ("Alice", "Bob")
+        ]
+        return accounts, client, TransactionMicroservice(client), ids
+
+    @staticmethod
+    def transfer(service, ids, amount, headers=None):
+        return service.handle(ServiceRequest("POST", "/transfers", {
+            "from_account_id": ids[0], "to_account_id": ids[1], "amount": amount,
+        }, headers=headers or {}))
+
+    def test_one_transfer_tells_one_story(self, bank):
+        accounts, client, transfers, ids = bank
+        number = self.transfer(transfers, ids, 100).headers["X-Trace-ID"]
+        story = assemble(number, transfers.observer.tracer, client.tracer, accounts.observer.tracer)
+        assert story.span_count() == 9          # the transfer, 4 calls, 4 answers
+        assert story.root_span.operation == "POST /transfers"
+        assert [len(l) - len(l.lstrip()) for l in story.tree().splitlines()] == [0] + [3, 6] * 4
+
+    def test_caller_number_is_continued_unless_suspicious(self, bank):
+        *_, transfers, ids = bank
+        def number(given):
+            return self.transfer(transfers, ids, 1, {"x-trace-id": given}).headers["X-Trace-ID"]
+        assert number("D-41") == "D-41"
+        assert number("a\nfaked log line") != "a\nfaked log line"
+
+    def test_success_refusal_and_breakdown_are_counted_apart(self, bank):
+        *_, transfers, ids = bank
+        self.transfer(transfers, ids, 100)
+        self.transfer(transfers, ids, 9000)
+        broken = TransactionMicroservice(ServiceClient(
+            "account-service", lambda request: ServiceResponse(503, {"error": "down"})
+        ))
+        self.transfer(broken, ids, 100)
+
+        counters = transfers.handle(ServiceRequest("GET", "/metrics")).body["counters"]
+        assert counters == {"requests_total": 2, "transfers_total": 1, "transfers_refused_total": 1}
+        counters = broken.handle(ServiceRequest("GET", "/metrics")).body["counters"]
+        assert counters == {
+            "requests_total": 1, "requests_failed_total": 1, "transfers_failed_total": 1,
+        }

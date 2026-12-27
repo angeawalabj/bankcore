@@ -329,7 +329,9 @@ class TestTransferUseCase:
         app_service.transfer(TransferCommand(alice, bob, 50_000.0, "user"))
 
         assert metrics.counter("transfers_total").value == 0
-        assert metrics.counter("transfers_failed_total").value == 1
+        # The bank said no: a refusal, not a breakdown (Day 20)
+        assert metrics.counter("transfers_refused_total").value == 1
+        assert metrics.counter("transfers_failed_total").value == 0
         assert metrics.histogram("transfer_amount_eur").count == 0
 
 

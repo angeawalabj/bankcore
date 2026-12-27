@@ -166,6 +166,27 @@ class TestBankSurvivesARestart:
         assert call("GET", f"{url}/accounts")[1]["count"] == 1
 
 
+class TestObservability:
+
+    def test_one_transfer_has_one_number_in_both_journals(self, launcher, accounts):
+        a_process, a_url = accounts
+        t_process, t_url = launcher.start("transaction-service", ACCOUNT_SERVICE_URL=a_url)
+        alice, bob = open_account(a_url, "Alice", 500), open_account(a_url, "Bob", 200)
+        call("POST", f"{t_url}/transfers", {
+            "from_account_id": alice, "to_account_id": bob, "amount": 100,
+        })
+        assert call("GET", f"{t_url}/metrics")[1]["counters"]["transfers_total"] == 1
+
+        outputs = []
+        for process in (t_process, a_process):
+            process.send_signal(signal.SIGTERM)
+            outputs.append(process.communicate(timeout=5)[0])
+        transfer = next(l for l in outputs[0].splitlines() if "POST /transfers" in l)
+        number = re.search(r"trace=(\S+)", transfer).group(1)
+        assert number != "-"
+        assert outputs[1].count(f"trace={number} ") == 4
+
+
 class TestRequests:
 
     def test_filters_reach_the_accounts(self, accounts):

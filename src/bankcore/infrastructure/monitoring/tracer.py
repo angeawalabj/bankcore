@@ -35,10 +35,13 @@ from __future__ import annotations
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Optional
+
+TRACE_HEADER = "X-Trace-ID"
+SPAN_HEADER  = "X-Span-ID"
 
 
 # ---------------------------------------------------------------------------
@@ -114,13 +117,38 @@ class Trace:
 
     @property
     def total_duration_ms(self) -> float:
+        """
+        From the first start to the last end. Adding the spans up would
+        count a step twice: once by itself, once inside its parent.
+        """
         if not self.spans:
             return 0.0
-        return sum(s.duration_ms for s in self.spans)
+        now   = time.monotonic()
+        start = min(s.started_at for s in self.spans)
+        end   = max(s.finished_at or now for s in self.spans)
+        return (end - start) * 1000
 
     @property
     def root_span(self) -> Optional[Span]:
-        return next((s for s in self.spans if s.parent_id is None), None)
+        """The first span whose parent is not here (none, or in another service)."""
+        known = {s.span_id for s in self.spans}
+        return next((s for s in self.spans if s.parent_id not in known), None)
+
+    def tree(self) -> str:
+        """The whole story, one indented line per step."""
+        known = {s.span_id for s in self.spans}
+        lines: list[str] = []
+
+        def add(span: Span, depth: int) -> None:
+            lines.append("   " * depth + f"{span.service} | {span.operation}")
+            for child in self.spans:
+                if child.parent_id == span.span_id:
+                    add(child, depth + 1)
+
+        for span in self.spans:
+            if span.parent_id not in known:
+                add(span, 0)
+        return "\n".join(lines)
 
     @property
     def has_errors(self) -> bool:
@@ -154,16 +182,42 @@ class Trace:
         )
 
 
+def assemble(trace_id: str, *tracers: "Tracer") -> Trace:
+    """
+    Put back together a story told by several services: each one only
+    keeps its own steps. This is the job of tools such as Jaeger.
+    """
+    spans = [
+        span for tracer in tracers
+        if (trace := tracer.get_trace(trace_id)) is not None
+        for span in trace.spans
+    ]
+    return Trace(trace_id, sorted(spans, key=lambda s: s.started_at))
+
+
 # ---------------------------------------------------------------------------
 # Tracer
 # ---------------------------------------------------------------------------
+
+# The step in progress. Shared by all tracers of a program, separate for
+# each thread or task: a call made during a step belongs to that step.
+_active_span: ContextVar[Optional[Span]] = ContextVar("active_span", default=None)
+
+
+def outgoing_headers() -> dict:
+    """What to send along with a request, so the next service continues the story."""
+    span = _active_span.get()
+    if span is None:
+        return {}
+    return {TRACE_HEADER: span.trace_id, SPAN_HEADER: span.span_id}
+
 
 class Tracer:
     """
     Distributed tracer for one microservice.
 
-    Maintains a thread-local active span so nested operations
-    automatically get the correct parent span ID.
+    A span opened while another one is active joins the same trace,
+    with that span as its parent. Only the most recent traces are kept.
 
     Usage:
         tracer = Tracer("transaction-service")
@@ -176,18 +230,26 @@ class Tracer:
                 child.set_tag("account_id", "ACC-001")
     """
 
-    def __init__(self, service_name: str) -> None:
+    def __init__(self, service_name: str, max_traces: int = 1000) -> None:
         self._service    = service_name
+        self._max_traces = max_traces
         self._traces:    dict[str, Trace] = {}
         self._lock       = threading.Lock()
-        self._local      = threading.local()   # thread-local active span
 
     def new_trace(self) -> str:
         """Create a new trace and return its ID."""
         trace_id = str(uuid.uuid4())[:12].upper()
         with self._lock:
-            self._traces[trace_id] = Trace(trace_id=trace_id)
+            self._remember(trace_id)
         return trace_id
+
+    def _remember(self, trace_id: str) -> Trace:
+        """Find or create a trace, forgetting the oldest one if needed."""
+        if trace_id not in self._traces:
+            while len(self._traces) >= self._max_traces:
+                del self._traces[next(iter(self._traces))]
+            self._traces[trace_id] = Trace(trace_id=trace_id)
+        return self._traces[trace_id]
 
     def start_span(
         self,
@@ -198,15 +260,13 @@ class Tracer:
         """
         Start a span. Use as a context manager for automatic finish.
 
-        If no trace_id provided, creates a new trace.
-        If no parent_id provided, uses the thread-local active span.
+        If no trace_id provided, joins the active trace, or creates one.
+        If no parent_id provided, uses the active span of the same trace.
         """
+        active = _active_span.get()
         if trace_id is None:
-            trace_id = self.new_trace()
-
-        # Use thread-local active span as parent if not specified
-        active = getattr(self._local, "active_span", None)
-        if parent_id is None and active is not None:
+            trace_id = active.trace_id if active else self.new_trace()
+        if parent_id is None and active is not None and active.trace_id == trace_id:
             parent_id = active.span_id
 
         span = Span(
@@ -218,17 +278,9 @@ class Tracer:
         )
 
         with self._lock:
-            if trace_id not in self._traces:
-                self._traces[trace_id] = Trace(trace_id=trace_id)
-            self._traces[trace_id].add_span(span)
+            self._remember(trace_id).add_span(span)
 
-        return SpanContext(span, self)
-
-    def _set_active(self, span: Optional[Span]) -> None:
-        self._local.active_span = span
-
-    def _get_active(self) -> Optional[Span]:
-        return getattr(self._local, "active_span", None)
+        return SpanContext(span)
 
     def get_trace(self, trace_id: str) -> Optional[Trace]:
         return self._traces.get(trace_id)
@@ -254,19 +306,17 @@ class Tracer:
 class SpanContext:
     """Context manager wrapper for Span."""
 
-    def __init__(self, span: Span, tracer: Tracer) -> None:
-        self._span   = span
-        self._tracer = tracer
-        self._prev_active: Optional[Span] = None
+    def __init__(self, span: Span) -> None:
+        self._span  = span
+        self._token = None
 
     def __enter__(self) -> Span:
-        self._prev_active = self._tracer._get_active()
-        self._tracer._set_active(self._span)
+        self._token = _active_span.set(self._span)
         return self._span
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
         if exc_type is not None:
             self._span.set_error(str(exc_val))
         self._span.finish()
-        self._tracer._set_active(self._prev_active)
+        _active_span.reset(self._token)
         return False   # don't suppress exceptions

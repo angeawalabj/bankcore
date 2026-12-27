@@ -29,6 +29,7 @@ import uuid
 from datetime import datetime
 from typing import Optional
 
+from bankcore.services.shared.observer import RequestObserver
 from bankcore.services.shared.service_client import (
     ServiceClient, ServiceRequest, ServiceResponse,
 )
@@ -86,6 +87,7 @@ class TransactionMicroservice:
         self._accounts = account_client
         self._log      = TransactionLog()
         self._config   = config or FakeConfig()
+        self.observer  = RequestObserver(self.SERVICE_NAME)
         self._bus      = bus   # Day 18: without a bus, nothing is published
 
     # ------------------------------------------------------------------
@@ -93,6 +95,26 @@ class TransactionMicroservice:
     # ------------------------------------------------------------------
 
     def handle(self, request: ServiceRequest) -> ServiceResponse:
+        """Answer a request, and note how it went (Day 20)."""
+        response  = self.observer.handle(request, self._route)
+        operation = request.path.strip("/")
+        if request.method.upper() == "POST" and operation in self._OPERATIONS:
+            self._count(operation, request, response)
+        return response
+
+    _OPERATIONS = ("transfers", "deposits", "withdrawals")
+
+    def _count(self, operation: str, request: ServiceRequest, response: ServiceResponse) -> None:
+        metrics = self.observer.metrics
+        if response.ok:
+            metrics.increment(f"{operation}_total")
+            metrics.observe(f"{operation}_amount_eur", float(request.body["amount"]))
+        elif response.status_code >= 500:
+            metrics.increment(f"{operation}_failed_total")
+        else:
+            metrics.increment(f"{operation}_refused_total")
+
+    def _route(self, request: ServiceRequest) -> ServiceResponse:
         method = request.method.upper()
         path   = request.path.rstrip("/")
 

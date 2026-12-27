@@ -29,6 +29,7 @@ TransactionService calls AccountService.
 from __future__ import annotations
 from typing import Optional
 
+from bankcore.services.shared.observer import RequestObserver
 from bankcore.services.shared.service_client import ServiceRequest, ServiceResponse
 from bankcore.infrastructure.persistence.in_memory_repository import (
     InMemoryAccountRepository,
@@ -58,6 +59,7 @@ class AccountService:
     SERVICE_NAME = "account-service"
 
     def __init__(self, repository=None, config=None) -> None:
+        self.observer = RequestObserver(self.SERVICE_NAME)
         self._container = BankContainer.build(
             config=config or FakeConfig(),
             alert_system=SpyAlertSystem(),
@@ -70,6 +72,10 @@ class AccountService:
     # ------------------------------------------------------------------
 
     def handle(self, request: ServiceRequest) -> ServiceResponse:
+        """Answer a request, and note how it went (Day 20)."""
+        return self.observer.handle(request, self._route)
+
+    def _route(self, request: ServiceRequest) -> ServiceResponse:
         """Route incoming requests to the appropriate handler."""
         method = request.method.upper()
         path   = request.path.rstrip("/")

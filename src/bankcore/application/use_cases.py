@@ -86,12 +86,20 @@ class TransferUseCase:
         self._metrics   = container.metrics
 
     def execute(self, command: TransferCommand) -> UseCaseResult:
+        try:
+            return self._execute(command)
+        except Exception:
+            # Not a refusal: something broke on our side (Day 20)
+            self._metrics.increment("transfers_failed_total")
+            raise
+
+    def _execute(self, command: TransferCommand) -> UseCaseResult:
         import time
         metrics = self._metrics
         started = time.perf_counter()
 
         def _fail(reason: str, code: str) -> UseCaseResult:
-            metrics.increment("transfers_failed_total")
+            metrics.increment("transfers_refused_total")
             return UseCaseResult.fail(reason, code=code)
 
         # Step 1: load domain objects
@@ -125,7 +133,7 @@ class TransferUseCase:
         pending.release()
 
         # Step 4: observability (Day 20) — only successful transfers count
-        # towards latency/amount distributions; failures already counted above.
+        # towards latency/amount distributions; refusals already counted above.
         metrics.increment("transfers_total")
         metrics.observe("transfer_latency_ms", (time.perf_counter() - started) * 1000)
         metrics.observe("transfer_amount_eur", command.amount)

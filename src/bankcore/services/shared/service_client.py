@@ -24,11 +24,12 @@ Clean Architecture rule:
 """
 
 from __future__ import annotations
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 from datetime import datetime
 
-from bankcore.infrastructure.monitoring.tracer import Tracer
+from bankcore.infrastructure.monitoring.tracer import Tracer, outgoing_headers
 
 
 @dataclass
@@ -79,7 +80,7 @@ class ServiceClient:
         self._name    = service_name
         self._handler = handler
         self._call_count = 0
-        self._call_log: list[dict] = []
+        self._call_log = deque(maxlen=1000)   # the most recent calls
         self._tracer  = Tracer(service_name)
 
     def get(self, path: str, params: dict = None) -> ServiceResponse:
@@ -109,6 +110,8 @@ class ServiceClient:
             span.set_tag("service", self._name)
             span.set_tag("http.method", method)
             span.set_tag("http.path", path)
+
+            req.headers.update(outgoing_headers())   # same story, next chapter
 
             start = time.perf_counter()
             resp  = self._handler(req)
