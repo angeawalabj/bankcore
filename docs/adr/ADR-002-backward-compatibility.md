@@ -1,6 +1,6 @@
 # ADR-002 — Rétrocompatibilité à chaque Jour
 
-**Statut :** Accepté  
+**Statut :** Accepté, assoupli au jour 29  
 **Date :** 2026-02-01  
 **Décideur :** Architecte principal
 
@@ -63,6 +63,23 @@ self._registry = registry if registry is not None else AccountRegistry()
 
 ---
 
+## Révision (jour 29) : ce que la règle protège vraiment
+
+La règle disait : « les tests des jours précédents ne sont jamais modifiés, sauf pour corriger des bugs ».
+Nous ne l'avons pas toujours suivie, et nous avons eu raison de ne pas le faire.
+
+- Certains anciens tests **décrivaient un défaut**. L'un d'eux exigeait que le journal d'audit s'ouvre avec
+  une clé publique (jour 28).
+- La route `PATCH /accounts/{id}/balance` a été **retirée** au jour 23. La garder aurait laissé en place la
+  façon dangereuse de déplacer de l'argent ([ADR-011](ADR-011-mouvements-numerotes.md)).
+
+La règle devient donc :
+
+1. Un nouveau jour n'oblige pas à réécrire les précédents. C'est toujours le cas général.
+2. Un ancien test ne change que s'il protège un défaut, ou un usage retiré exprès. Le message de commit dit
+   alors pourquoi.
+3. Un usage retiré exprès a son ADR.
+
 ## Validation
 
-**J29 :** `pytest tests/` → 1000+ tests, 0 régression depuis J01.
+La suite complète passe à chaque commit : `PYTHONPATH=src python -m pytest tests/`.
