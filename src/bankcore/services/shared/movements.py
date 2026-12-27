@@ -11,7 +11,9 @@ Repeating a request is safe because each movement carries its own number
 from __future__ import annotations
 from typing import Callable
 
-from bankcore.services.shared.service_client import ServiceResponse
+from bankcore.services.shared.service_client import (
+    ATTEMPTS_HEADER, NEVER_SENT, ServiceResponse,
+)
 
 # post(path, body) -> ServiceResponse
 Post = Callable[[str, dict], ServiceResponse]
@@ -30,10 +32,6 @@ def move(post: Post, account_id: str, amount: float, operation_id: str,
 def reverse(post: Post, account_id: str, operation_id: str) -> ServiceResponse:
     """Undo a movement, whether or not we know that it took place."""
     return _insist(post, f"/accounts/{account_id}/reversals", {"operation_id": operation_id})
-
-
-# Our own protections answered in place of the service: nothing was sent
-NEVER_SENT = {"CIRCUIT_OPEN", "BULKHEAD_FULL"}
 
 
 def is_uncertain(response: ServiceResponse) -> bool:
@@ -56,4 +54,6 @@ def _insist(post: Post, path: str, body: dict) -> ServiceResponse:
         if not is_uncertain(response):
             return response
         doubt = response
+        if ATTEMPTS_HEADER in response.headers:
+            break   # the client below already insisted: once is enough
     return doubt

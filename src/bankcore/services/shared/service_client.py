@@ -58,6 +58,13 @@ class ServiceResponse:
         return f"ServiceResponse({self.status_code}, {list(self.body.keys())})"
 
 
+# Our own protections answered in place of the service: nothing was sent
+NEVER_SENT = {"CIRCUIT_OPEN", "BULKHEAD_FULL"}
+
+# Set on a response by a client that already insisted (Day 25)
+ATTEMPTS_HEADER = "X-Attempts"
+
+
 # Type for a request handler function
 RequestHandler = Callable[[ServiceRequest], ServiceResponse]
 
