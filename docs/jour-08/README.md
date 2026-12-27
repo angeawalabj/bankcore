@@ -1,126 +1,319 @@
-# Jour 08 — Liskov Substitution Principle (LSP)
+# Jour 08 — Le compte qui a arrêté la banque
 
-## Le principe
+*Principe découvert aujourd'hui : la substitution de Liskov (LSP, le L de SOLID).*
 
-> "Si S est un sous-type de T, alors les objets de type T peuvent être
-> remplacés par des objets de type S sans altérer les propriétés
-> désirables du programme."
-> — Barbara Liskov (1987)
+## Trois heures du matin
 
-En pratique : partout où le code accepte un `Account`, il doit fonctionner
-**sans surprise** avec `CurrentAccount`, `SavingsAccount`, `ProAccount`,
-ou tout type futur enregistré via `AccountTypeRegistry` (Jour 07).
+Chaque nuit de fin de mois, un programme parcourt tous les comptes et prélève 2 €
+de frais. Il fait si bien son travail que plus personne n'y pense.
 
-**Le signal d'une violation LSP :**
+La semaine dernière, la banque a lancé un nouveau produit : le compte bloqué. Il
+rapporte plus, mais l'argent ne peut pas sortir avant une date donnée. Il a été
+ajouté proprement, sans modifier une seule ligne existante, comme au
+[jour 7](../jour-07/README.md).
+
+À trois heures du matin, le programme s'arrête sur le compte de Bob. Tous les
+clients qui le suivent dans la liste sont oubliés.
+
+---
+
+## Que s'est-il passé ?
+
+Voici le programme de nuit, et un compte ordinaire :
+
 ```python
-# isinstance() dans la logique métier = violation LSP
-if isinstance(account, SavingsAccount):
-    # traitement spécial
-elif isinstance(account, ProAccount):
-    # autre traitement spécial
+class Compte:
+    def __init__(self, nom, solde):
+        self.nom = nom
+        self.solde = solde
+
+    def retirer(self, montant):
+        if montant > self.solde:
+            return False
+        self.solde -= montant
+        return True
+
+
+def prelever_frais(comptes):
+    for compte in comptes:
+        if compte.retirer(2):
+            print(f"{compte.nom} : 2 € prélevés")
+        else:
+            print(f"{compte.nom} : refusé")
+```
+
+Et voici le compte bloqué. Un retrait y est interdit, il lève donc une erreur :
+
+```python
+class CompteBloque(Compte):
+    def retirer(self, montant):
+        raise PermissionError("compte bloqué jusqu'en juin")
+
+
+comptes = [Compte("Alice", 100), CompteBloque("Bob", 500), Compte("Chloé", 100)]
+
+try:
+    prelever_frais(comptes)
+except PermissionError as erreur:
+    print(f"ARRÊT : {erreur}")
+
+# Alice : 2 € prélevés
+# ARRÊT : compte bloqué jusqu'en juin
+```
+
+Chloé n'apparaît nulle part.
+
+Pris séparément, tout se défend. Le programme de nuit est correct, et interdire un
+retrait sur un compte bloqué l'est aussi. C'est leur rencontre qui échoue :
+`CompteBloque` se présente comme un compte, mais il ne répond pas comme un compte.
+
+---
+
+## Deux réparations tentantes
+
+### « On va l'éviter »
+
+```python
+def prelever_frais_prudent(comptes):
+    for compte in comptes:
+        if isinstance(compte, CompteBloque):
+            continue
+        compte.retirer(2)
+```
+
+Cela règle cette nuit. Mais le virement, le retrait au guichet et le paiement par
+carte appellent eux aussi `retirer()`. Il faudra ajouter ce test partout, puis
+recommencer au prochain compte un peu particulier.
+
+### « On va faire comme si »
+
+Plus discret : ne plus lever d'erreur, et répondre que tout va bien.
+
+```python
+class CompteBloqueMenteur(Compte):
+    def retirer(self, montant):
+        return True  # on ne touche à rien
+
+
+bob = CompteBloqueMenteur("Bob", 500)
+
+prelever_frais([bob])  # affiche : Bob : 2 € prélevés
+print(bob.solde)       # 500
+```
+
+Le programme va jusqu'au bout, mais il annonce un prélèvement qui n'a jamais eu
+lieu. Une panne se voit le lendemain. Un mensonge peut durer des mois.
+
+---
+
+## Tenir la même promesse
+
+Quand vous louez une voiture, vous ne lisez pas le manuel avant de démarrer. Peu
+importe la marque : le frein est à gauche de l'accélérateur. Imaginez un modèle où
+les deux seraient inversés. Ce serait bien une voiture, mais personne ne pourrait
+la conduire sans danger.
+
+`retirer()` fait elle aussi une promesse. Personne ne l'avait écrite, alors
+faisons-le :
+
+1. si elle répond `True`, le montant exact a quitté le compte ;
+2. si elle répond `False`, rien n'a changé ;
+3. un simple refus ne provoque pas d'erreur.
+
+Le compte bloqué peut très bien la tenir :
+
+```python
+class CompteBloque(Compte):
+    def retirer(self, montant):
+        return False  # refusé, et rien n'a bougé
+
+
+comptes = [Compte("Alice", 100), CompteBloque("Bob", 500), Compte("Chloé", 100)]
+prelever_frais(comptes)
+
+# Alice : 2 € prélevés
+# Bob : refusé
+# Chloé : 2 € prélevés
+```
+
+`prelever_frais()` n'a pas changé d'une ligne. Chloé est de retour, et le prochain
+compte passera aussi, à condition de tenir la même promesse.
+
+---
+
+## Remplacer sans prévenir
+
+C'est ce que demande le principe de substitution, formulé par l'informaticienne
+Barbara Liskov en 1987 :
+
+> **Puis-je remplacer un compte par un autre sans prévenir le code qui
+> l'utilise ?**
+
+Hériter d'une classe ne donne pas seulement ses méthodes. On reprend aussi ses
+engagements.
+
+### « Mais mon compte épargne refuse plus souvent ! »
+
+Bonne objection : il garde toujours 50 €, donc il refuse des retraits qu'un compte
+courant accepterait. Est-ce une promesse rompue ?
+
+Non, car la promesse dit qu'un retrait **peut** être refusé. Le code qui l'utilise
+s'y attend. Un compte a le droit d'avoir ses propres règles, pas celui de
+surprendre.
+
+### Quatre façons de rompre une promesse
+
+| Ce que fait le remplaçant | Ce qui arrive |
+|---|---|
+| Il lève une erreur que personne n'attend | Le programme s'arrête |
+| Il répond `True` sans rien faire | Le programme ment |
+| Il répond `False`, mais modifie quand même le solde | L'argent disparaît |
+| Il répond autre chose que prévu | Le programme comprend de travers |
+
+La dernière est sournoise en Python. Regardez :
+
+```python
+class CompteBavard(Compte):
+    def retirer(self, montant):
+        return "Refusé, désolé"
+
+
+prelever_frais([CompteBavard("Zoé", 500)])  # affiche : Zoé : 2 € prélevés
+```
+
+Un texte non vide compte comme « vrai » dans un `if`. Le refus, pourtant écrit en
+toutes lettres, est pris pour un accord.
+
+---
+
+## Vérifier la promesse
+
+Puisque la promesse est la même pour tous, un seul test peut servir à tous les
+comptes, y compris ceux qui n'existent pas encore :
+
+```python
+def tient_sa_promesse(compte):
+    avant = compte.solde
+    reponse = compte.retirer(10)
+
+    if reponse is True:
+        return compte.solde == avant - 10
+    if reponse is False:
+        return compte.solde == avant
+    return False  # ni oui ni non : ce n'était pas prévu
+
+
+print(tient_sa_promesse(Compte("Alice", 100)))             # True
+print(tient_sa_promesse(CompteBloque("Bob", 500)))         # True
+print(tient_sa_promesse(CompteBloqueMenteur("Bob", 500)))  # False
+print(tient_sa_promesse(CompteBavard("Zoé", 500)))         # False
+```
+
+BankCore possède un outil semblable, `AccountContractVerifier`. Il contrôle six
+engagements, par exemple qu'un dépôt augmente toujours le solde :
+
+```python
+from bankcore.account_contract import AccountContractVerifier
+from bankcore.account_factory import AccountFactory
+
+compte_essai = AccountFactory.create("savings", "Test", 1_000.0)
+print(AccountContractVerifier().check(compte_essai))  # []
+```
+
+Une liste vide signifie qu'aucun manquement n'a été trouvé. Utilisez toujours un
+compte d'essai : le contrôle effectue de vrais dépôts et de vrais retraits.
+
+La promesse elle-même est décrite dans
+[account.py](../../src/bankcore/account.py), et son contrôle dans
+[account_contract.py](../../src/bankcore/account_contract.py).
+
+---
+
+## Jusqu'où aller ?
+
+- **Écrivez la promesse.** Une phrase sous le nom de la méthode suffit. Une
+  promesse que personne ne connaît sera rompue par accident.
+- **Ne promettez pas trop.** Si `Compte` garantissait que le solde reste positif,
+  le compte pro et son découvert n'auraient plus leur place.
+- **Un test ne prouve pas tout.** `tient_sa_promesse()` essaie un seul montant. Un
+  compte peut bien se tenir à 10 € et surprendre à 20 000 €.
+
+### BankCore s'est fait prendre aussi
+
+Chaque compte du projet a deux méthodes qui doivent toujours être d'accord :
+`can_withdraw()` dit si un retrait est possible, `withdraw()` l'effectue. Un test
+les comparait avec cinq montants, et tout semblait en ordre.
+
+Puis nous avons essayé 20 000 € sur un compte courant bien rempli. La première
+répondait oui, la seconde refusait : l'une avait oublié le plafond de 10 000 €. Le
+test utilisait un compte de 1 000 €, si bien que le solde refusait toujours avant
+que le plafond n'ait son mot à dire.
+
+C'est corrigé, et des montants placés juste avant et juste après chaque limite ont
+rejoint les tests. C'est là que les promesses se rompent.
+
+### Quand s'en soucier ?
+
+Le principe ne vous concerne que si du code utilise **indifféremment** l'un ou
+l'autre. Deux classes que personne n'échange n'ont rien à se promettre.
+
+Et si un remplaçant ne peut vraiment pas tenir la promesse ? C'est souvent qu'il ne
+devrait pas hériter de cette classe.
+
+---
+
+## À vous de jouer
+
+La banque lance un compte premium. Chaque retrait coûte 1 € de service :
+
+```python
+class ComptePremium(Compte):
+    def retirer(self, montant):
+        self.solde -= 1
+        return super().retirer(montant)
+
+
+print(tient_sa_promesse(ComptePremium("Léa", 100)))  # False
+```
+
+Quelles promesses sont rompues ? Corrigez la classe sans renoncer aux frais.
+
+<details>
+<summary>Voir une solution</summary>
+
+Il y en a deux. Un retrait accepté de 10 € en retire 11, et un retrait refusé coûte
+quand même 1 €. Les frais méritent leur propre opération :
+
+```python
+class ComptePremium(Compte):
+    def facturer_service(self):
+        return super().retirer(1)
+
+
+lea = ComptePremium("Léa", 100)
+print(tient_sa_promesse(lea))  # True
+
+lea.facturer_service()
+print(lea.solde)  # 89
+```
+
+Celui qui facture le fait désormais ouvertement, au lieu de le cacher dans un
+retrait.
+
+</details>
+
+Les tests du jour font passer les mêmes épreuves à tous les types de comptes :
+
+```bash
+PYTHONPATH=src python -m pytest tests/test_lsp.py
 ```
 
 ---
 
-## Les violations potentielles dans BankCore
+## La suite
 
-### Violation 1 : préconditions renforcées dans SavingsAccount
+Tous les comptes savent recevoir et retirer de l'argent. Mais seul le compte
+épargne rapporte des intérêts. Faut-il obliger les autres à faire semblant ?
+Rendez-vous au [jour 9](../jour-09/README.md).
 
-`Account.withdraw()` contrat implicite : "si le solde est suffisant,
-le retrait réussit".
-
-`SavingsAccount.withdraw()` ajoute : "ET le solde restant doit être ≥ 50€".
-
-C'est une précondition plus stricte que le parent — violation LSP.
-
-**Résolution :** documenter explicitement le contrat dans `Account.withdraw()`
-pour que la précondition soit connue de tous. Un sous-type peut **affaiblir**
-les préconditions (accepter plus), jamais les **renforcer** (accepter moins).
-
-### Violation 2 : postconditions affaiblies dans ProAccount
-
-`Account.withdraw()` contrat implicite : "après retrait, balance >= 0".
-
-`ProAccount.withdraw()` : balance peut devenir négative (découvert).
-
-C'est une postcondition plus faible — potentielle violation si du code
-suppose `account.balance >= 0` après tout retrait réussi.
-
-**Résolution :** le contrat de `Account` doit explicitement permettre
-un solde négatif pour les types qui l'autorisent. On introduit
-`min_possible_balance` comme propriété abstraite.
-
-### Violation 3 : apply_interest() n'existe que sur SavingsAccount
-
-```python
-account = AccountFactory.create("savings", "Bob", 1000.0)
-account.apply_interest()   # OK
-
-account = AccountFactory.create("current", "Alice", 1000.0)
-account.apply_interest()   # AttributeError — LSP violée
-```
-
-Un service qui appelle `apply_interest()` sur n'importe quel `Account`
-plantera sur les types qui ne l'ont pas.
-
-**Résolution :** `apply_interest()` ne doit pas être appelé via
-l'interface `Account` — il appartient à une interface `InterestBearing`
-séparée. Anticipation du Jour 09 (ISP).
-
----
-
-## La décision
-
-**Formaliser les contrats de `Account` avec des invariants explicites.**
-
-Introduire :
-1. `min_possible_balance` — propriété que chaque sous-type déclare
-2. `can_withdraw(amount)` — vérifie la faisabilité sans effet de bord
-3. `AccountContractVerifier` — vérifie les invariants LSP pour tout `Account`
-
-Ces outils permettent de tester LSP mécaniquement :
-```python
-verifier = AccountContractVerifier()
-verifier.verify(account)   # passe pour tout Account valide
-```
-
----
-
-## Règles LSP pour Account (contrat formel)
-
-| Règle | Description |
-|-------|-------------|
-| **Invariant 1** | `account_id` est non-vide et immuable après construction |
-| **Invariant 2** | `balance` reflète exactement la somme algébrique des transactions |
-| **Invariant 3** | `deposit(amount)` avec amount > 0 augmente toujours le solde |
-| **Invariant 4** | `withdraw()` retourne `False` sans modifier le solde si la règle échoue |
-| **Invariant 5** | `balance >= min_possible_balance` toujours vrai |
-| **Invariant 6** | `get_info()` retourne toujours les clés requises |
-
----
-
-## Ce que ce jour prouve
-
-Un test LSP passe si **tout sous-type existant et futur** satisfait
-les invariants définis sur le type parent. `AccountContractVerifier`
-sera réutilisé dans les tests de tout nouveau type de compte enregistré
-via `AccountTypeRegistry` (Jour 07).
-
----
-
-## Connexion avec les jours suivants
-
-- **Jour 09 (ISP)** : `apply_interest()` sera déplacée vers
-  `InterestBearing` — résout la Violation 3 proprement
-- **Jour 10 (DIP)** : les services recevront `Account` par injection,
-  jamais `SavingsAccount` ou `CurrentAccount` directement
-
----
-
-## Complexité aujourd'hui
-
-- 1 nouveau fichier : `account_contract.py`
-- Modifications légères : `account.py` (ajout de `min_possible_balance`,
-  `can_withdraw()`)
-- 207 tests existants : **tous verts sans modification**
-- Nouveaux tests : `test_lsp.py`
+[← Jour 7](../jour-07/README.md) · [Accueil](../../README.md)
