@@ -1,131 +1,321 @@
-# Jour 06 — Single Responsibility Principle (SRP)
+# Jour 06 — Il manque 75 centimes
 
-## Le principe
+*Principe découvert aujourd'hui : la responsabilité unique (SRP, le S de SOLID).*
 
-> "Une classe ne devrait avoir qu'une seule raison de changer."
-> — Robert C. Martin
+## Une petite demande sans danger
 
-Une "raison de changer" = un acteur (une équipe, un métier, un besoin)
-qui pourrait demander une modification. Si deux équipes différentes doivent
-modifier la même classe pour des raisons différentes, cette classe viole le SRP.
+Le service clientèle a une idée : les relevés seraient plus agréables à lire
+sans les centimes. Afficher « 10 € » plutôt que « 10,25 € », rien de plus.
+
+La modification prend deux minutes. Le lendemain, la comptabilité appelle : il
+manque 75 centimes dans les totaux.
+
+Personne n'a touché à la comptabilité. Que s'est-il passé ?
 
 ---
 
-## Les violations dans BankCore
+## La classe qui faisait tout
 
-### Violation 1 : `Account` a trois responsabilités
+Depuis le premier jour, tout ce qui concerne un compte se range dans la classe
+`Compte`. C'est logique, et au début, c'est même pratique :
 
 ```python
-class Account:
-    # Responsabilité 1 : modèle de données (owner, balance, account_id)
-    # Responsabilité 2 : règles métier (withdraw, deposit, validations)
-    # Responsabilité 3 : historique des transactions (_transactions, get_transactions)
+class Compte:
+    def __init__(self, nom):
+        self.nom = nom
+        self.solde = 0
+        self.operations = []
+
+    def deposer(self, montant):
+        self.solde += montant
+        self.operations.append(montant)
+
+    def _montants(self):
+        return self.operations
+
+    def releve(self):  # pour le service clientèle
+        return " | ".join(f"{m} €" for m in self._montants())
+
+    def total(self):  # pour la comptabilité
+        return sum(self._montants())
+
+
+alice = Compte("Alice")
+for montant in (10.25, 20.25, 30.25):
+    alice.deposer(montant)
+
+print(alice.releve())  # 10.25 € | 20.25 € | 30.25 €
+print(alice.total())   # 60.75
 ```
 
-**Qui veut changer quoi ?**
-- L'équipe BDD veut changer la structure de `TransactionRecord` → touche `Account`
-- L'équipe Métier veut changer les règles de retrait → touche `Account`
-- L'équipe API veut changer le format de `get_info()` → touche `Account`
+Le relevé et le total utilisent la même méthode, `_montants()`. Un bon réflexe :
+on évite de se répéter.
 
-Trois équipes, une classe.
-
-### Violation 2 : `AccountFactory` a deux responsabilités
+Arrive la demande du service clientèle. Vous arrondissez les montants là où ils
+sont lus :
 
 ```python
-class AccountFactory:
-    # Responsabilité 1 : créer des comptes selon leur type
-    # Responsabilité 2 : lire la configuration et appliquer les limites
+class CompteArrondi(Compte):
+    def _montants(self):
+        return [round(m) for m in self.operations]
+
+
+alice = CompteArrondi("Alice")
+for montant in (10.25, 20.25, 30.25):
+    alice.deposer(montant)
+
+print(alice.releve())  # 10 € | 20 € | 30 €
+print(alice.total())   # 60
 ```
 
-La logique de "quelles limites appliquer" appartient à un
-`AccountConfigResolver` — pas à la Factory.
+*(On crée ici une deuxième classe pour garder les deux versions sous les yeux.
+Dans la vraie vie, vous auriez modifié `Compte`.)*
 
-### Violation 3 : `TransactionService` connaît trop de détails
-
-`TransactionService` construit lui-même les `BankEvent` avec tous leurs
-champs — c'est la responsabilité d'un `EventBuilder`.
+Le relevé est parfait. Le total, lui, est passé de 60,75 à 60. Deux services qui
+ne se parlent jamais partageaient une ligne de code sans le savoir.
 
 ---
 
-## La décision
+## Réparer vite, ou réparer pour de bon ?
 
-**Extraire trois nouvelles classes :**
+La réparation rapide consiste à arrondir seulement dans `releve()`. Elle marche,
+et si le compte n'évolue presque plus, **elle suffit**.
 
-1. `TransactionHistory` — gère l'historique des opérations d'un compte
-2. `AccountConfigResolver` — résout les limites et frais selon le type de compte
-3. `EventBuilder` — construit les `BankEvent` de façon cohérente
+Mais regardez qui peut demander de modifier cette seule classe :
 
-`Account`, `AccountFactory` et `TransactionService` perdent des
-responsabilités. Ils ne font pas moins — ils font leur chose unique mieux.
+| Service | Ce qu'il peut vouloir changer |
+|---|---|
+| La direction de la banque | Les règles de dépôt et de retrait |
+| La comptabilité | Le calcul des totaux, ce que l'on conserve |
+| Le service clientèle | L'aspect du relevé |
+
+Trois services, trois rythmes, un seul fichier. Pour changer la présentation
+d'un relevé, on ouvre le code qui déplace l'argent des clients. Un jour ou
+l'autre, quelqu'un renversera quelque chose.
 
 ---
 
-## Diagramme
+## À chacun son métier
+
+Dans un restaurant, le cuisinier prépare, le serveur sert et le caissier encaisse.
+On peut changer la décoration de l'addition sans entrer en cuisine.
+
+Donnons un métier à chaque morceau de code :
+
+```python
+class Historique:
+    """Conserve les opérations. Demandé par la comptabilité."""
+
+    def __init__(self):
+        self._montants = []
+
+    def noter(self, montant):
+        self._montants.append(montant)
+
+    def montants(self):
+        return list(self._montants)
+
+    def total(self):
+        return sum(self._montants)
+
+
+class Compte:
+    """Applique les règles de la banque."""
+
+    def __init__(self, nom):
+        self.nom = nom
+        self.solde = 0
+        self.historique = Historique()
+
+    def deposer(self, montant):
+        self.solde += montant
+        self.historique.noter(montant)
+
+
+def imprimer_releve(compte):
+    """Présente les opérations. Demandé par le service clientèle."""
+    return " | ".join(f"{round(m)} €" for m in compte.historique.montants())
+```
+
+Le relevé est arrondi, comme demandé. Et la comptabilité ?
+
+```python
+alice = Compte("Alice")
+for montant in (10.25, 20.25, 30.25):
+    alice.deposer(montant)
+
+print(imprimer_releve(alice))    # 10 € | 20 € | 30 €
+print(alice.historique.total())  # 60.75
+```
+
+Les 75 centimes sont revenus. Surtout, le service clientèle peut désormais
+changer d'avis chaque semaine : son code ne touche plus ni l'argent ni les
+comptes.
 
 ```mermaid
-classDiagram
-    class Account {
-        +account_id: str
-        +owner_name: str
-        +balance: float
-        +deposit(amount) bool
-        +withdraw(amount) bool
-        +get_info() dict
-    }
-
-    class TransactionHistory {
-        -_records: list
-        +record(amount, description)
-        +get_all() list
-        +count() int
-        +last() TransactionRecord
-    }
-
-    class AccountConfigResolver {
-        +resolve_daily_limit(account_type) float
-        +resolve_overdraft(account_type) float
-        +resolve_min_balance(account_type) float
-        +resolve_monthly_fee(account_type) float
-    }
-
-    class EventBuilder {
-        +transfer_event(from_acc, to_acc, amount) BankEvent
-        +deposit_event(account, amount) BankEvent
-        +withdrawal_event(account, amount) BankEvent
-    }
-
-    Account --> TransactionHistory : owns
-    AccountFactory --> AccountConfigResolver : uses
-    TransactionService --> EventBuilder : uses
+flowchart LR
+    D[Direction] --> C[Compte]
+    K[Comptabilité] --> H[Historique]
+    S[Service clientèle] --> R[imprimer_releve]
+    C --> H
+    R --> H
 ```
 
 ---
 
-## Ce que le SRP n'est PAS
+## Une seule raison de changer
 
-**Ce n'est pas :** "une classe = une méthode" ou "une classe = 20 lignes".
-Une classe peut être grande si tout ce qu'elle fait relève d'un seul
-domaine de responsabilité.
+C'est le principe de responsabilité unique, *Single Responsibility Principle* en
+anglais. On le résume souvent par « une classe ne doit faire qu'une chose », et
+c'est ce qui le rend difficile à appliquer : qu'est-ce qu'**une** chose ?
 
-**C'est :** si tu dois expliquer ce que fait une classe avec "et", c'est
-probablement une violation. `Account` gère les données **et** l'historique
-**et** le format de sortie → violation.
+La question suivante est bien plus utile :
 
----
+> **Qui pourrait me demander de modifier cette classe ?**
 
-## Connexion avec les jours suivants
-
-- **Jour 07 (OCP)** : `AccountConfigResolver` sera étendu sans modification
-  grâce à Open/Closed
-- **Jour 09 (ISP)** : on vérifiera que les nouvelles interfaces sont précises
-- **Jour 10 (DIP)** : `TransactionService` recevra `EventBuilder` par injection
+Une seule équipe ? Tout va bien, même si la classe est longue. Plusieurs équipes,
+pour des raisons différentes ? Il y a sans doute plusieurs classes cachées dans
+la même.
 
 ---
 
-## Complexité aujourd'hui
+## Le rangement dans BankCore
 
-- 3 nouveaux fichiers : `transaction_history.py`, `account_config.py`, `event_builder.py`
-- Modifications légères : `account.py`, `account_factory.py`, `transaction_service.py`
-- 148 tests existants : **tous doivent passer sans modification**
-- Nouveaux tests : `test_srp_refactoring.py`
-- Principe clé : **refactoring ≠ réécriture**
+Trois classes du projet ont été allégées :
+
+| Avant | Ce qui en est sorti |
+|---|---|
+| `Account` conservait aussi l'historique | `TransactionHistory`, dans [transaction_history.py](../../src/bankcore/transaction_history.py) |
+| `AccountFactory` cherchait aussi les limites de chaque compte | `AccountConfigResolver`, dans [account_config.py](../../src/bankcore/account_config.py) |
+| `TransactionService` rédigeait aussi les annonces | `EventBuilder`, dans [event_builder.py](../../src/bankcore/event_builder.py) |
+
+Pour celui qui utilise un compte, rien n'a changé :
+
+```python
+from bankcore.account_factory import AccountFactory
+
+compte = AccountFactory.create("current", "Alice", 100.0)
+compte.deposit(50.0)
+
+print(len(compte.get_transactions()))  # 2
+```
+
+`Account` ne conserve plus rien lui-même : il transmet la demande à
+`TransactionHistory`. Changer l'intérieur sans changer la façon de s'en servir,
+c'est ce que l'on appelle **refactoriser**.
+
+### Comment s'y prendre sans tout casser
+
+1. Vérifiez que des tests couvrent la classe. Sinon, écrivez-les d'abord.
+2. Déplacez **une seule** responsabilité.
+3. Relancez les tests. S'ils passent, enregistrez, puis passez à la suivante.
+
+Profiter du rangement pour ajouter une nouveauté est tentant. Résistez : si un
+test échoue, vous ne sauriez plus lequel des deux changements en est la cause.
+
+---
+
+## Ranger, mais jusqu'où ?
+
+On peut aussi trop ranger. Voici ce que donne le principe pris au pied de la
+lettre :
+
+```python
+class Depot:
+    def executer(self, compte, montant):
+        compte.solde += montant
+
+
+class Retrait:
+    def executer(self, compte, montant):
+        compte.solde -= montant
+```
+
+Une classe par verbe. Mais le jour où la banque revoit ses règles de solde, il
+faudra modifier les deux, ensemble, et pour la même raison. Elles n'auraient
+jamais dû être séparées.
+
+> **Ce qui change ensemble reste ensemble. Ce qui change pour des raisons
+> différentes se sépare.**
+
+Dans un food-truck, une seule personne cuisine, sert et encaisse, et tout le monde
+est content. Un petit programme écrit par une seule personne peut faire pareil.
+Séparez quand le mélange commence à gêner : deux personnes modifient toujours le
+même fichier, ou une correction en casse une autre.
+
+Séparer a aussi un prix : plus de fichiers, et un détour de plus pour suivre ce
+qui se passe.
+
+---
+
+## À vous de jouer
+
+Le programme de fidélité a sa propre classe :
+
+```python
+class ClientFidele:
+    def __init__(self, nom, achats):
+        self.nom = nom
+        self.achats = achats
+
+    def points(self):
+        return sum(self.achats) // 10
+
+    def etiquette(self):
+        return f"{self.nom.upper()} ({self.points()} points)"
+
+
+print(ClientFidele("Léa", [120, 80]).etiquette())  # LÉA (20 points)
+```
+
+Le marketing décide du calcul des points. Le service du courrier décide de
+l'aspect des étiquettes. Séparez les deux, puis doublez les points **sans ouvrir
+le code des étiquettes**.
+
+<details>
+<summary>Voir une solution</summary>
+
+```python
+class ClientFidele:
+    def __init__(self, nom, achats):
+        self.nom = nom
+        self.achats = achats
+
+
+def calculer_points(client):  # le marketing
+    return sum(client.achats) // 5
+
+
+def imprimer_etiquette(nom, points):  # le courrier
+    return f"{nom.upper()} ({points} points)"
+
+
+lea = ClientFidele("Léa", [120, 80])
+print(imprimer_etiquette(lea.nom, calculer_points(lea)))  # LÉA (40 points)
+```
+
+L'étiquette reçoit un nombre de points. Elle ne sait pas d'où il vient, et c'est
+très bien ainsi.
+
+</details>
+
+**Pour aller plus loin.** Dans [account.py](../../src/bankcore/account.py), la
+méthode `get_info()` prépare un résumé du compte pour l'extérieur. Est-elle à sa
+place ? Il n'y a pas de réponse unique : cherchez qui pourrait demander de la
+modifier, et faites-vous votre avis.
+
+Les tests du jour vérifient chaque morceau séparément :
+
+```bash
+PYTHONPATH=src python -m pytest tests/test_srp_refactoring.py
+```
+
+---
+
+## La suite
+
+Tout est mieux rangé, et la banque a déjà de nouvelles demandes. Peut-on y
+répondre sans rouvrir un code qui marche ? C'est ce que nous verrons au
+[jour 7](../jour-07/README.md).
+
+[← Jour 5](../jour-05/README.md) · [Accueil](../../README.md)
