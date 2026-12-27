@@ -21,7 +21,7 @@ Connection to Day 03 (Observer):
 
 from __future__ import annotations
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Optional
 
 from bankcore.infrastructure.messaging.message_bus import Consumer, Message
@@ -102,10 +102,12 @@ class FraudDetectionConsumer(Consumer):
 
         # Rule 2: High frequency
         if account_id:
-            now    = datetime.now()
-            cutoff = now.replace(second=max(0, now.second - 60))
+            # When it happened, not when we read it: a queue may lag behind.
+            # Sliding window, so nothing hides across two clock minutes.
+            now    = message.published_at
+            cutoff = now - timedelta(minutes=1)
             times  = self._tx_times.get(account_id, [])
-            recent = [t for t in times if t >= cutoff]
+            recent = [t for t in times if t > cutoff]
             recent.append(now)
             self._tx_times[account_id] = recent
 
@@ -167,16 +169,22 @@ class NotificationConsumer(Consumer):
         amount = payload.get("amount", 0)
 
         if message.topic == Topics.TRANSFER_COMPLETED:
-            text = (
-                f"Transfer of {amount:.2f} EUR completed. "
-                f"New balance: {payload.get('from_balance_after', 'N/A'):.2f} EUR."
-            )
+            text    = f"Transfer of {amount:.2f} EUR completed."
+            balance = payload.get("from_balance_after")
+            if balance is not None:
+                text += f" New balance: {balance:.2f} EUR."
             self._notifications.append(
                 Notification(account_id=account_id, channel="sms", message=text)
             )
 
         elif message.topic == Topics.DEPOSIT_COMPLETED:
             text = f"Deposit of {amount:.2f} EUR received."
+            self._notifications.append(
+                Notification(account_id=account_id, channel="sms", message=text)
+            )
+
+        elif message.topic == Topics.WITHDRAWAL_COMPLETED:
+            text = f"Withdrawal of {amount:.2f} EUR from your account."
             self._notifications.append(
                 Notification(account_id=account_id, channel="sms", message=text)
             )
@@ -227,12 +235,14 @@ class AnalyticsConsumer(Consumer):
         amount  = float(payload.get("amount", 0))
         tx_type = message.topic.split(".")[-1]   # "completed", "deposit", etc.
 
-        self._records.append({
-            "tx_id":    payload.get("tx_id", ""),
-            "type":     tx_type,
-            "amount":   amount,
-            "recorded": datetime.now().isoformat(),
-        })
+        # A refused transfer is counted by type, but no money moved
+        if message.topic != Topics.TRANSFER_FAILED:
+            self._records.append({
+                "tx_id":    payload.get("tx_id", ""),
+                "type":     tx_type,
+                "amount":   amount,
+                "recorded": datetime.now().isoformat(),
+            })
 
         self._volume_by_type[tx_type] = self._volume_by_type.get(tx_type, 0) + amount
         self._count_by_type[tx_type]  = self._count_by_type.get(tx_type, 0) + 1

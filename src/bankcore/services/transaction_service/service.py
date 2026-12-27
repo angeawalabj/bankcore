@@ -34,6 +34,7 @@ from bankcore.services.shared.service_client import (
 )
 from bankcore.domain.amounts import is_positive_amount
 from bankcore.config_manager import ConfigManager
+from bankcore.infrastructure.messaging.consumers import Topics
 from bankcore.protocols import FakeConfig
 
 
@@ -76,10 +77,16 @@ class TransactionMicroservice:
 
     SERVICE_NAME = "transaction-service"
 
-    def __init__(self, account_client: ServiceClient, config: FakeConfig = None) -> None:
+    def __init__(
+        self,
+        account_client: ServiceClient,
+        config: FakeConfig = None,
+        bus=None,
+    ) -> None:
         self._accounts = account_client
         self._log      = TransactionLog()
         self._config   = config or FakeConfig()
+        self._bus      = bus   # Day 18: without a bus, nothing is published
 
     # ------------------------------------------------------------------
     # HTTP-style router
@@ -90,7 +97,10 @@ class TransactionMicroservice:
         path   = request.path.rstrip("/")
 
         if method == "POST" and path == "/transfers":
-            return self._transfer(request)
+            response = self._transfer(request)
+            if not response.ok:
+                self._publish_refusal(request.body, response)
+            return response
 
         if method == "POST" and path == "/deposits":
             return self._deposit(request)
@@ -121,7 +131,8 @@ class TransactionMicroservice:
           3. Validate business rules (balance, limits)
           4. Update both balances via AccountService PATCH
           5. Log transaction record
-          6. Return result
+          6. Publish what happened (Day 18)
+          7. Return result
         """
         body = request.body
         from_id = body.get("from_account_id", "")
@@ -232,7 +243,19 @@ class TransactionMicroservice:
             "initiated_by":    body.get("initiated_by", "api"),
         })
 
-        # Step 6: Return result
+        # Step 6: Tell whoever is interested — the money has already moved
+        self._publish(Topics.TRANSFER_COMPLETED, {
+            "tx_id": tx_id,
+            "from_account_id": from_id,
+            "to_account_id":   to_id,
+            "amount":          amount,
+            "from_balance_after": new_from,
+            "to_balance_after":   new_to,
+        })
+        self._publish_balance(from_id, new_from)
+        self._publish_balance(to_id, new_to)
+
+        # Step 7: Return result
         return ServiceResponse(200, {
             "tx_id":             tx_id,
             "success":           True,
@@ -283,6 +306,12 @@ class TransactionMicroservice:
             "balance_after": new_balance,
             "initiated_by": body.get("initiated_by", "api"),
         })
+
+        self._publish(Topics.DEPOSIT_COMPLETED, {
+            "tx_id": tx_id, "account_id": account_id,
+            "amount": amount, "balance_after": new_balance,
+        })
+        self._publish_balance(account_id, new_balance)
 
         return ServiceResponse(200, {
             "tx_id":        tx_id,
@@ -344,12 +373,40 @@ class TransactionMicroservice:
             "initiated_by": body.get("initiated_by", "api"),
         })
 
+        self._publish(Topics.WITHDRAWAL_COMPLETED, {
+            "tx_id": tx_id, "account_id": account_id,
+            "amount": amount, "balance_after": new_balance,
+        })
+        self._publish_balance(account_id, new_balance)
+
         return ServiceResponse(200, {
             "tx_id":        tx_id,
             "success":      True,
             "account_id":   account_id,
             "amount":       amount,
             "balance_after": new_balance,
+        })
+
+    # ------------------------------------------------------------------
+    # News for the other services (Day 18)
+    # ------------------------------------------------------------------
+
+    def _publish(self, topic: str, payload: dict) -> None:
+        if self._bus is not None:
+            self._bus.publish(topic, payload, source=self.SERVICE_NAME)
+
+    def _publish_balance(self, account_id: str, balance: float) -> None:
+        self._publish(Topics.BALANCE_UPDATED, {"account_id": account_id, "balance": balance})
+
+    def _publish_refusal(self, body: dict, response: ServiceResponse) -> None:
+        """A refused transfer is news; an unreadable request is not."""
+        if response.body.get("code") == "VALIDATION_ERROR":
+            return
+        self._publish(Topics.TRANSFER_FAILED, {
+            "from_account_id": body.get("from_account_id"),
+            "to_account_id":   body.get("to_account_id"),
+            "amount":          float(body["amount"]),
+            "reason":          response.body.get("error"),
         })
 
     # ------------------------------------------------------------------

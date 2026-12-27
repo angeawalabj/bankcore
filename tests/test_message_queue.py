@@ -251,21 +251,27 @@ class TestDeadLetterQueue:
 
 class TestIdempotency:
 
-    def test_same_message_id_processed_once(self, bus):
+    def test_redelivered_message_is_processed_once(self, bus):
+        """The very same message arrives twice: the consumer sees it once."""
         consumer = RecordingConsumer()
         bus.subscribe("test", consumer)
+        message = bus.publish("test", {"data": 1})
+        assert bus._dispatch_to_consumer(message, consumer).success is True
+        assert consumer.received == [message]
 
-        # Publish then simulate re-delivery with same message_id
-        msg = bus.publish("test", {"data": 1})
+    def test_redelivery_does_not_deprive_another_consumer(self, bus):
+        first, second = RecordingConsumer(), RecordingConsumer()
+        bus.subscribe("test", first)
+        message = bus.publish("test", {"data": 1})
+        bus._dispatch_to_consumer(message, second)
+        assert second.received == [message]
 
-        # Manually re-dispatch same message (simulates re-delivery)
-        consumer2 = RecordingConsumer()
-        bus.subscribe("test.again", consumer2)
-        # The idempotency key is per (message_id, consumer)
-        # A new publish creates a new message_id — that's fine
-        msg2 = bus.publish("test", {"data": 2})
-        assert msg.message_id != msg2.message_id
-        assert len(consumer.received) == 2   # two distinct messages, both processed
+    def test_two_messages_with_the_same_content_are_both_processed(self, bus):
+        consumer = RecordingConsumer()
+        bus.subscribe("test", consumer)
+        bus.publish("test", {"data": 1})
+        bus.publish("test", {"data": 1})
+        assert len(consumer.received) == 2
 
 
 # ---------------------------------------------------------------------------
@@ -300,6 +306,22 @@ class TestFraudDetectionConsumer:
         bus.publish(Topics.DEPOSIT_COMPLETED,  {"amount": 500.0, "account_id": "A"})
         assert fraud.alert_count() == 2
 
+    @pytest.mark.parametrize("seconds, alerts", [
+        ([57, 58, 59, 60, 61, 62], 1),       # six within a minute, across 10:01
+        ([0, 10, 20, 30, 40], 0),            # five: allowed
+        ([0, 10, 20, 30, 40, 61], 0),        # the first one is too old
+        ([0, 100, 200, 300, 400, 500], 0),   # spread out
+    ])
+    def test_frequency_uses_a_sliding_minute(self, seconds, alerts):
+        from datetime import datetime, timedelta
+        fraud = FraudDetectionConsumer()
+        for second in seconds:
+            fraud.process(Message(
+                Topics.TRANSFER_COMPLETED, {"amount": 1.0, "from_account_id": "A"},
+                published_at=datetime(2026, 1, 1, 10, 0) + timedelta(seconds=second),
+            ))
+        assert fraud.alert_count() == alerts
+
 
 # ---------------------------------------------------------------------------
 # NotificationConsumer
@@ -317,6 +339,20 @@ class TestNotificationConsumer:
         })
         assert notif.notification_count() == 1
         assert notif.notifications[0].channel == "sms"
+
+    def test_withdrawal_sends_sms(self, bus):
+        notif = NotificationConsumer()
+        bus.subscribe("transaction.*", notif)
+        bus.publish(Topics.WITHDRAWAL_COMPLETED, {"account_id": "ACC-001", "amount": 40.0})
+        assert notif.notifications[0].channel == "sms"
+        assert "40.00" in notif.notifications[0].message
+
+    def test_transfer_without_balance_still_sends_sms(self, bus):
+        notif = NotificationConsumer()
+        bus.subscribe("transaction.*", notif)
+        bus.publish(Topics.TRANSFER_COMPLETED, {"from_account_id": "ACC-001", "amount": 40.0})
+        assert notif.notification_count() == 1
+        assert bus.dlq.count() == 0
 
     def test_fraud_alert_sends_email(self, bus):
         notif = NotificationConsumer()
@@ -456,92 +492,67 @@ class TestCacheInvalidationConsumer:
 # ---------------------------------------------------------------------------
 
 class TestTransactionServicePublishesEvents:
+    """The real service publishes: no helper does it in its place."""
 
-    def _setup(self, account_svc, alice_id, bob_id):
-        registry = ServiceRegistry()
-        base     = registry.register("account-service", account_svc.handle)
-        bus      = MessageBus()
-        tx_svc   = TransactionMicroserviceWithBus(base, bus)
-        return bus, tx_svc
-
-    def test_transfer_publishes_completed_event(self, account_svc, alice_id, bob_id):
-        bus, tx_svc = self._setup(account_svc, alice_id, bob_id)
-        audit = AuditConsumer()
+    @pytest.fixture
+    def bank(self, account_svc, bus):
+        accounts = ServiceRegistry().register("account-service", account_svc.handle)
+        service  = TransactionMicroservice(accounts, bus=bus)
+        audit    = AuditConsumer()
         bus.subscribe("#", audit)
 
-        tx_svc.transfer(alice_id, bob_id, 300.0)
+        def post(path, **body):
+            return service.handle(ServiceRequest("POST", path, body=body))
 
-        assert audit.log_count() >= 1
-        topics = [e["topic"] for e in audit.log]
-        assert Topics.TRANSFER_COMPLETED in topics
+        post.topics = lambda: [e["topic"] for e in audit.log]
+        post.audit  = audit
+        return post
 
-    def test_failed_transfer_publishes_failed_event(self, account_svc, alice_id, bob_id):
-        bus, tx_svc = self._setup(account_svc, alice_id, bob_id)
-        audit = AuditConsumer()
-        bus.subscribe("#", audit)
+    def test_transfer(self, bank, alice_id, bob_id):
+        assert bank("/transfers", from_account_id=alice_id, to_account_id=bob_id, amount=300.0).ok
+        assert bank.topics() == [
+            Topics.TRANSFER_COMPLETED, Topics.BALANCE_UPDATED, Topics.BALANCE_UPDATED]
+        payloads = [e["payload"] for e in bank.audit.log]
+        assert payloads[0]["amount"] == 300.0 and payloads[0]["tx_id"]
+        assert payloads[1:] == [
+            {"account_id": alice_id, "balance": 1_700.0},
+            {"account_id": bob_id,   "balance": 1_300.0},
+        ]
 
-        tx_svc.transfer(alice_id, bob_id, 99_999.0)   # should fail
+    @pytest.mark.parametrize("path, topic", [
+        ("/deposits",    Topics.DEPOSIT_COMPLETED),
+        ("/withdrawals", Topics.WITHDRAWAL_COMPLETED),
+    ])
+    def test_deposit_and_withdrawal(self, bank, alice_id, path, topic):
+        assert bank(path, account_id=alice_id, amount=50.0).ok
+        assert bank.topics() == [topic, Topics.BALANCE_UPDATED]
 
-        topics = [e["topic"] for e in audit.log]
-        assert Topics.TRANSFER_FAILED in topics
+    def test_refused_transfer(self, bank, alice_id, bob_id):
+        assert not bank("/transfers", from_account_id=alice_id, to_account_id=bob_id,
+                        amount=9_000.0).ok
+        assert bank.topics() == [Topics.TRANSFER_FAILED]
+        assert "Insufficient funds" in bank.audit.log[0]["payload"]["reason"]
 
-    def test_multiple_consumers_all_notified(self, account_svc, alice_id, bob_id):
-        bus, tx_svc = self._setup(account_svc, alice_id, bob_id)
+    @pytest.mark.parametrize("amount", ["abc", None, -5, "nan"])
+    def test_malformed_request_is_not_news(self, bank, alice_id, bob_id, amount):
+        bank("/transfers", from_account_id=alice_id, to_account_id=bob_id, amount=amount)
+        assert bank.topics() == []
 
-        fraud     = FraudDetectionConsumer(amount_threshold=100.0)
+    def test_broken_subscriber_does_not_break_the_transfer(self, bank, bus, alice_id, bob_id):
+        bus.subscribe("#", BrokenConsumer())
+        assert bank("/transfers", from_account_id=alice_id, to_account_id=bob_id, amount=10.0).ok
+
+    def test_refused_transfer_is_not_volume(self, bank, bus, alice_id, bob_id):
         analytics = AnalyticsConsumer()
-        audit     = AuditConsumer()
-
-        bus.subscribe("transaction.*", fraud)
         bus.subscribe("transaction.*", analytics)
-        bus.subscribe("#",            audit)
+        for amount in (100.0, 9_000.0):
+            bank("/transfers", from_account_id=alice_id, to_account_id=bob_id, amount=amount)
+        assert analytics.total_volume == 100.0
+        assert analytics.count_by_type("failed") == 1
 
-        tx_svc.transfer(alice_id, bob_id, 500.0)
-
-        assert analytics.total_count >= 1
-        assert audit.log_count()     >= 1
-
-
-# ---------------------------------------------------------------------------
-# Helper: TransactionMicroservice with MessageBus integration
-# ---------------------------------------------------------------------------
-
-from bankcore.services.shared.service_client import ServiceClient
-
-class TransactionMicroserviceWithBus(TransactionMicroservice):
-    """
-    Extended TransactionMicroservice that publishes domain events.
-    Wraps the parent _transfer/_deposit/_withdrawal to emit messages.
-    """
-
-    def __init__(self, account_client: ServiceClient, bus: MessageBus) -> None:
-        super().__init__(account_client)
-        self._bus = bus
-
-    def transfer(self, from_id: str, to_id: str, amount: float) -> dict:
-        resp = self.handle(ServiceRequest(
+    def test_without_a_bus_nothing_changes(self, account_svc, alice_id, bob_id):
+        accounts = ServiceRegistry().register("account-service", account_svc.handle)
+        response = TransactionMicroservice(accounts).handle(ServiceRequest(
             "POST", "/transfers",
-            body={"from_account_id": from_id, "to_account_id": to_id, "amount": amount}
-        ))
-        if resp.ok:
-            self._bus.publish(
-                Topics.TRANSFER_COMPLETED,
-                {**resp.body, "source": "transaction-service"},
-                source="transaction-service",
-            )
-            self._bus.publish(
-                Topics.BALANCE_UPDATED,
-                {"account_id": from_id, "balance": resp.body.get("from_balance_after")},
-            )
-            self._bus.publish(
-                Topics.BALANCE_UPDATED,
-                {"account_id": to_id, "balance": resp.body.get("to_balance_after")},
-            )
-        else:
-            self._bus.publish(
-                Topics.TRANSFER_FAILED,
-                {"from_account_id": from_id, "to_account_id": to_id,
-                 "amount": amount, "reason": resp.body.get("error")},
-                source="transaction-service",
-            )
-        return resp.body
+            body={"from_account_id": alice_id, "to_account_id": bob_id, "amount": 10.0}))
+        assert response.ok
