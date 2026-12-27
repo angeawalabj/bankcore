@@ -49,9 +49,9 @@ class ValidationDecorator(TransactionDecorator):
     the wrapped processor is never called.
     """
 
-    def __init__(self, processor: TransactionProcessor) -> None:
+    def __init__(self, processor: TransactionProcessor, config=None) -> None:
         super().__init__(processor)
-        self._config = ConfigManager.get_instance()
+        self._config = config or ConfigManager.get_instance()
 
     def deposit(self, account, amount: float) -> dict:
         if account is None:
@@ -171,9 +171,10 @@ class RateLimitDecorator(TransactionDecorator):
         processor: TransactionProcessor,
         max_per_window: int | None = None,
         window_seconds: int = 60,
+        config=None,
     ) -> None:
         super().__init__(processor)
-        self._config    = ConfigManager.get_instance()
+        self._config    = config or ConfigManager.get_instance()
         self._max       = max_per_window or self._config.get(
             "limits.max_daily_transactions", 5
         )
@@ -297,6 +298,7 @@ def build_pipeline(
     apply_fees: bool = True,
     fee_calculator: FeeCalculator | None = None,
     max_per_window: int | None = None,
+    config=None,
 ) -> TransactionProcessor:
     """
     Assemble a TransactionProcessor pipeline with the standard decorator stack.
@@ -309,6 +311,9 @@ def build_pipeline(
       - Production: all True
       - Internal transfers: apply_fees=False
 
+    config is handed to every layer that needs it (Day 10 — DIP).
+    Without it, layers fall back to the global ConfigManager.
+
     Usage:
         pipeline = build_pipeline(TransactionService())
         result   = pipeline.transfer(alice, bob, 500.0)
@@ -319,13 +324,13 @@ def build_pipeline(
         processor = FeeDecorator(processor, fee_calculator)
 
     if validate:
-        processor = ValidationDecorator(processor)
+        processor = ValidationDecorator(processor, config)
 
     if log:
         processor = LoggingDecorator(processor)
 
     if rate_limit:
-        processor = RateLimitDecorator(processor, max_per_window)
+        processor = RateLimitDecorator(processor, max_per_window, config=config)
 
     return processor
 

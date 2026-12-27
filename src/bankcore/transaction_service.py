@@ -39,7 +39,7 @@ class TransactionService(TransactionProcessor):
         success = account.deposit(amount, description="Deposit via TransactionService")
 
         if success:
-            self._alert_system.publish(EventBuilder.deposit_event(account, amount))
+            self._alert_system.publish(self._builder.deposit_event(account, amount))
 
         return {
             "success":      success,
@@ -55,7 +55,7 @@ class TransactionService(TransactionProcessor):
         success = account.withdraw(amount, description="Withdrawal via TransactionService")
 
         if success:
-            self._alert_system.publish(EventBuilder.withdrawal_event(account, amount))
+            self._alert_system.publish(self._builder.withdrawal_event(account, amount))
 
         return {
             "success":      success,
@@ -94,7 +94,7 @@ class TransactionService(TransactionProcessor):
             return {"success": False, "reason": "Deposit failed — withdrawal reversed."}
 
         self._alert_system.publish(
-            EventBuilder.transfer_event(from_account, to_account, amount)
+            self._builder.transfer_event(from_account, to_account, amount)
         )
 
         return {

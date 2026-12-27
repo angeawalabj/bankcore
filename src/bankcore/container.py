@@ -131,6 +131,7 @@ class BankCoreContainer:
             apply_fees=apply_fees,
             fee_calculator=calculator,
             max_per_window=max_per_window,
+            config=self._config,
         )
 
     # ------------------------------------------------------------------
@@ -219,6 +220,7 @@ class BankContainer:
             apply_fees=apply_fees,
             fee_calculator=calc,
             max_per_window=max_per_window,
+            config=self._config,
         )
 
     def register_standard_observers(self):
