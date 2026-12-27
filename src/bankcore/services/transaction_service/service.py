@@ -134,6 +134,11 @@ class TransactionMicroservice:
                 "error": "from_account_id and to_account_id are required.",
                 "code":  "VALIDATION_ERROR",
             })
+        if from_id == to_id:
+            return ServiceResponse(422, {
+                "error": "Source and destination accounts must differ.",
+                "code":  "VALIDATION_ERROR",
+            })
         try:
             amount = float(amount)
         except (ValueError, TypeError):
@@ -165,6 +170,13 @@ class TransactionMicroservice:
         to_account   = to_resp.body
 
         # Step 3: Validate business rules
+        refusal = (
+            self._refuse_if_closed(from_account)
+            or self._refuse_if_closed(to_account)
+        )
+        if refusal:
+            return refusal
+
         from_balance = from_account.get("balance", 0)
         min_balance  = from_account.get("min_possible_balance", 0)
 
@@ -176,6 +188,10 @@ class TransactionMicroservice:
                 ),
                 "code": "INSUFFICIENT_FUNDS",
             })
+
+        refusal = self._refuse_if_over_limit(from_account, amount)
+        if refusal:
+            return refusal
 
         # Step 4: Update balances via AccountService
         new_from = from_balance - amount
@@ -246,6 +262,10 @@ class TransactionMicroservice:
         if not resp.ok:
             return ServiceResponse(resp.status_code, resp.body)
 
+        refusal = self._refuse_if_closed(resp.body)
+        if refusal:
+            return refusal
+
         new_balance = resp.body.get("balance", 0) + amount
 
         patch = self._accounts.patch(
@@ -290,6 +310,10 @@ class TransactionMicroservice:
         if not resp.ok:
             return ServiceResponse(resp.status_code, resp.body)
 
+        refusal = self._refuse_if_closed(resp.body)
+        if refusal:
+            return refusal
+
         current_balance = resp.body.get("balance", 0)
         min_balance     = resp.body.get("min_possible_balance", 0)
         new_balance     = current_balance - amount
@@ -299,6 +323,10 @@ class TransactionMicroservice:
                 "error": f"Insufficient funds. Balance: {current_balance:.2f}.",
                 "code":  "INSUFFICIENT_FUNDS",
             })
+
+        refusal = self._refuse_if_over_limit(resp.body, amount)
+        if refusal:
+            return refusal
 
         patch = self._accounts.patch(
             f"/accounts/{account_id}/balance", {"balance": new_balance}
@@ -322,6 +350,29 @@ class TransactionMicroservice:
             "account_id":   account_id,
             "amount":       amount,
             "balance_after": new_balance,
+        })
+
+    # ------------------------------------------------------------------
+    # Rules stated by AccountService, applied here
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _refuse_if_closed(account: dict) -> Optional[ServiceResponse]:
+        if account.get("status") != "CLOSED":
+            return None
+        return ServiceResponse(422, {
+            "error": f"Account {account.get('account_id')} is closed.",
+            "code":  "ACCOUNT_CLOSED",
+        })
+
+    @staticmethod
+    def _refuse_if_over_limit(account: dict, amount: float) -> Optional[ServiceResponse]:
+        limit = account.get("daily_limit")
+        if limit is None or amount <= limit:
+            return None
+        return ServiceResponse(422, {
+            "error": f"Amount {amount:.2f} exceeds the account limit of {limit:.2f} EUR.",
+            "code":  "LIMIT_EXCEEDED",
         })
 
     def _list_transactions(self, request: ServiceRequest) -> ServiceResponse:

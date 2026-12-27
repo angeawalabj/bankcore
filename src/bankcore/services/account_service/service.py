@@ -63,6 +63,7 @@ class AccountService:
         )
         self._repo = InMemoryAccountRepository()
         self._app  = BankApplicationService(self._container, registry=self._repo)
+        self._closed: set[str] = set()   # ids of closed accounts, kept for reference
 
     # ------------------------------------------------------------------
     # HTTP-style router
@@ -115,7 +116,9 @@ class AccountService:
             spec = (spec & type_spec) if spec else type_spec
 
         page = self._repo.find(spec, page=1, page_size=1000)
-        accounts = [a.get_info() for a in page.items]
+        accounts = [
+            a.get_info() for a in page.items if a.account_id not in self._closed
+        ]
         return ServiceResponse(200, {
             "accounts": accounts,
             "count":    len(accounts),
@@ -131,6 +134,8 @@ class AccountService:
         info = account.get_info()
         # Include min_possible_balance for TransactionService validation
         info["min_possible_balance"] = account.min_possible_balance
+        info["daily_limit"] = getattr(account, "daily_limit", None)   # None: no limit
+        info["status"] = "CLOSED" if account_id in self._closed else "ACTIVE"
         return ServiceResponse(200, info)
 
     def _create_account(self, request: ServiceRequest) -> ServiceResponse:
@@ -161,6 +166,12 @@ class AccountService:
         account = self._repo.find_by_id(account_id)
         if account is None:
             return ServiceResponse(404, {"error": f"Account {account_id} not found."})
+
+        if account_id in self._closed:
+            return ServiceResponse(422, {
+                "error": f"Account {account_id} is closed.",
+                "code":  "ACCOUNT_CLOSED",
+            })
 
         new_balance = request.body.get("balance")
         if new_balance is None:
@@ -195,7 +206,16 @@ class AccountService:
         account = self._repo.find_by_id(account_id)
         if account is None:
             return ServiceResponse(404, {"error": f"Account {account_id} not found."})
-        # Mark as closed (simplified — full implementation in production)
+        # Closing an account must not make money (or a debt) disappear
+        if account.balance != 0:
+            return ServiceResponse(422, {
+                "error": (
+                    f"Account {account_id} still holds {account.balance:.2f} EUR. "
+                    "Bring it to zero before closing it."
+                ),
+                "code": "ACCOUNT_NOT_EMPTY",
+            })
+        self._closed.add(account_id)
         return ServiceResponse(200, {"account_id": account_id, "status": "CLOSED"})
 
     # ------------------------------------------------------------------
