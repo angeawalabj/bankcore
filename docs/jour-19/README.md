@@ -297,8 +297,6 @@ déplacez des données, cherchez toujours celles qui dorment à côté.
 
 - **L'historique des virements reste en mémoire.** Les comptes survivent à un redémarrage, la liste
   des opérations tenue par le service des virements, non.
-- **Un mot de passe traîne dans le fichier Compose**, celui de RabbitMQ. Le
-  [jour 28](../jour-28/README.md) lui trouvera un meilleur endroit.
 
 ---
 
