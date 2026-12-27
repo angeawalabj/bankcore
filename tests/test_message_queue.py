@@ -416,7 +416,7 @@ class TestCacheInvalidationConsumer:
         caching  = CachingServiceClient(base, cache, ttl=60)
 
         # Pre-warm cache
-        caching.get(f"/accounts/{alice_id}")
+        caching.get(f"/accounts/{alice_id}/profile")
         assert cache.active_size() == 1
 
         # Wire up invalidation consumer
@@ -440,14 +440,14 @@ class TestCacheInvalidationConsumer:
         bus.subscribe(Topics.BALANCE_UPDATED, invalidator)
 
         # Cache alice
-        caching.get(f"/accounts/{alice_id}")
+        caching.get(f"/accounts/{alice_id}/profile")
         calls_after_cache = base.call_count
 
         # Invalidate via message
         bus.publish(Topics.BALANCE_UPDATED, {"account_id": alice_id})
 
         # Next GET should re-fetch (cache miss)
-        caching.get(f"/accounts/{alice_id}")
+        caching.get(f"/accounts/{alice_id}/profile")
         assert base.call_count == calls_after_cache + 1
 
 

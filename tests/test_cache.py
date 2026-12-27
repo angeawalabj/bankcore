@@ -233,33 +233,33 @@ class TestCacheStats:
 class TestCachingServiceClient:
 
     def test_first_get_is_cache_miss(self, caching_client, alice_id):
-        caching_client.get(f"/accounts/{alice_id}")
+        caching_client.get(f"/accounts/{alice_id}/profile")
         assert caching_client.stats.misses == 1
         assert caching_client.stats.hits   == 0
 
     def test_second_get_is_cache_hit(self, caching_client, alice_id):
-        caching_client.get(f"/accounts/{alice_id}")
-        caching_client.get(f"/accounts/{alice_id}")
+        caching_client.get(f"/accounts/{alice_id}/profile")
+        caching_client.get(f"/accounts/{alice_id}/profile")
         assert caching_client.stats.hits   == 1
         assert caching_client.stats.misses == 1
 
     def test_cached_response_matches_original(self, caching_client, alice_id):
-        first  = caching_client.get(f"/accounts/{alice_id}")
-        second = caching_client.get(f"/accounts/{alice_id}")
+        first  = caching_client.get(f"/accounts/{alice_id}/profile")
+        second = caching_client.get(f"/accounts/{alice_id}/profile")
         assert first.body == second.body
         assert first.status_code == second.status_code
 
     def test_hit_does_not_call_downstream(self, base_client, cache, alice_id):
         caching = CachingServiceClient(base_client, cache)
-        caching.get(f"/accounts/{alice_id}")   # miss — calls downstream
+        caching.get(f"/accounts/{alice_id}/profile")   # miss — calls downstream
         calls_after_miss = base_client.call_count
 
-        caching.get(f"/accounts/{alice_id}")   # hit — no downstream call
+        caching.get(f"/accounts/{alice_id}/profile")   # hit — no downstream call
         assert base_client.call_count == calls_after_miss   # unchanged
 
     def test_balance_path_never_cached(self, caching_client, alice_id):
         """
-        Balance path bypasses the cache entirely (NEVER_CACHE_PATTERNS).
+        Balance path bypasses the cache entirely (not in CACHEABLE_PATHS).
         Cache stats are not consulted — hits and misses both remain 0.
         The downstream service is always called directly.
         """
@@ -281,19 +281,19 @@ class TestCachingServiceClient:
 
     def test_patch_bypasses_cache(self, caching_client, alice_id):
         # First, cache the profile
-        caching_client.get(f"/accounts/{alice_id}")
+        caching_client.get(f"/accounts/{alice_id}/profile")
         assert caching_client.stats.hits == 0   # miss
 
         # Patch invalidates cache
         caching_client.patch(f"/accounts/{alice_id}/balance", {"balance": 1500.0})
 
         # Next GET should be a miss (cache was invalidated)
-        caching_client.get(f"/accounts/{alice_id}")
+        caching_client.get(f"/accounts/{alice_id}/profile")
         assert caching_client.stats.hits == 0   # still no hits — re-fetched
 
     def test_patch_invalidates_related_keys(self, caching_client, alice_id):
         # Cache the profile
-        caching_client.get(f"/accounts/{alice_id}")   # miss, now cached
+        caching_client.get(f"/accounts/{alice_id}/profile")   # miss, now cached
         assert caching_client.cache.active_size() == 1
 
         # PATCH triggers invalidation
@@ -301,22 +301,22 @@ class TestCachingServiceClient:
         assert caching_client.cache.active_size() == 0
 
     def test_invalidate_explicit(self, caching_client, alice_id):
-        caching_client.get(f"/accounts/{alice_id}")   # cache it
+        caching_client.get(f"/accounts/{alice_id}/profile")   # cache it
         caching_client.invalidate(alice_id)
         assert caching_client.cache.active_size() == 0
 
     def test_404_not_cached(self, caching_client):
         """Non-OK responses should never be cached."""
-        caching_client.get("/accounts/NONEXISTENT")   # 404
-        caching_client.get("/accounts/NONEXISTENT")   # should hit service again
+        caching_client.get("/accounts/NONEXISTENT/profile")   # 404
+        caching_client.get("/accounts/NONEXISTENT/profile")   # should hit service again
         assert caching_client.stats.misses == 2
         assert caching_client.stats.hits   == 0
 
     def test_different_paths_cached_separately(self, caching_client, alice_id, bob_id):
-        caching_client.get(f"/accounts/{alice_id}")
-        caching_client.get(f"/accounts/{bob_id}")
-        caching_client.get(f"/accounts/{alice_id}")   # hit
-        caching_client.get(f"/accounts/{bob_id}")     # hit
+        caching_client.get(f"/accounts/{alice_id}/profile")
+        caching_client.get(f"/accounts/{bob_id}/profile")
+        caching_client.get(f"/accounts/{alice_id}/profile")   # hit
+        caching_client.get(f"/accounts/{bob_id}/profile")     # hit
         assert caching_client.stats.hits   == 2
         assert caching_client.stats.misses == 2
 
@@ -329,42 +329,63 @@ class TestBankingCacheRules:
 
     def test_profile_data_is_cached(self, caching_client, alice_id):
         """owner_name, account_type, min_possible_balance are cacheable."""
-        first  = caching_client.get(f"/accounts/{alice_id}")
-        second = caching_client.get(f"/accounts/{alice_id}")
+        first  = caching_client.get(f"/accounts/{alice_id}/profile")
+        second = caching_client.get(f"/accounts/{alice_id}/profile")
 
         assert second.body["owner_name"]   == first.body["owner_name"]
         assert second.body["account_type"] == first.body["account_type"]
         assert caching_client.stats.hits   == 1
 
-    def test_balance_always_live(self, base_client, cache, account_svc, alice_id):
-        """
-        Balance must NEVER come from cache — even between two reads.
-        If we cache the balance and a deposit occurs, the cached balance
-        would be stale, enabling overdrafts or double-spending.
-        """
-        caching = CachingServiceClient(base_client, cache)
+    def test_profile_contains_nothing_that_changes(self, account_svc, alice_id):
+        """Only what may be remembered: no balance, no limit, no status."""
+        body = account_svc.handle(ServiceRequest("GET", f"/accounts/{alice_id}/profile")).body
+        assert set(body) == {"account_id", "owner_name", "account_type", "created_at"}
 
-        # Read balance path (should never be cached)
-        r1 = caching.get(f"/accounts/{alice_id}")
-        balance_1 = r1.body["balance"]
+    @pytest.mark.parametrize("path", ["/accounts/{id}", "/accounts"])
+    def test_balance_always_live(self, caching_client, account_svc, alice_id, path):
+        """Whoever changes the balance, the next read must show it."""
+        path = path.format(id=alice_id)
 
-        # Simulate a deposit directly on AccountService
+        def balance():
+            body = caching_client.get(path).body
+            return body["accounts"][0]["balance"] if "accounts" in body else body["balance"]
+
+        assert balance() == 2_000.0
         account_svc.handle(ServiceRequest(
-            "PATCH", f"/accounts/{alice_id}/balance",
-            body={"balance": 2_500.0}
+            "PATCH", f"/accounts/{alice_id}/balance", body={"balance": 2_500.0}
         ))
+        assert balance() == 2_500.0
 
-        # Read again — MUST reflect new balance (not stale cache)
-        r2 = caching.get(f"/accounts/{alice_id}")
-        # The profile GET IS cached (second time), so balance comes from cache
-        # This is the key trade-off documented in ADR:
-        # We cache the full account info for TTL seconds.
-        # In production, the PATCH call invalidates the cache.
-        # The caching client was just patched, so cache should be invalidated.
-        # Since we didn't go through caching_client.patch, the cache is still there.
-        # This documents the limitation and why the CachingServiceClient must
-        # be used for ALL calls (not bypassed for direct PATCH).
-        assert r1.body["balance"] == 2_000.0   # original
+    def test_two_desks_cannot_spend_the_same_money(self, base_client, alice_id):
+        north, south = CachingServiceClient(base_client), CachingServiceClient(base_client)
+        north.get(f"/accounts/{alice_id}")   # Alice checks her account up north
+        request = ServiceRequest(
+            "POST", "/withdrawals", body={"account_id": alice_id, "amount": 1_800.0})
+
+        assert TransactionMicroservice(south).handle(request).status_code == 200
+        assert TransactionMicroservice(north).handle(request).status_code == 422
+        assert base_client.get(f"/accounts/{alice_id}").body["balance"] == 200.0
+
+    def test_filtered_list_shows_a_new_account(self, caching_client, alice_id):
+        current = {"type": "current"}
+        assert caching_client.get("/accounts", current).body["count"] == 1
+        caching_client.post("/accounts", {"owner_name": "Zoe", "account_type": "current"})
+        assert caching_client.get("/accounts", current).body["count"] == 2
+
+    def test_editing_a_response_does_not_edit_the_cache(self, caching_client, alice_id):
+        path = f"/accounts/{alice_id}/profile"
+        for _ in range(3):   # the miss, then two hits
+            response = caching_client.get(path)
+            assert response.body["owner_name"] == "Alice"
+            response.body["owner_name"] = "Mallory"
+
+    def test_transaction_record_is_cached(self, base_client, alice_id):
+        service = TransactionMicroservice(base_client)
+        tx_id = service.handle(ServiceRequest(
+            "POST", "/deposits", body={"account_id": alice_id, "amount": 10.0})).body["tx_id"]
+        client = CachingServiceClient(ServiceRegistry().register("tx", service.handle))
+        assert client.get(f"/transactions/{tx_id}").body == client.get(f"/transactions/{tx_id}").body
+        assert client.stats.hits == 1
 
 
 # ---------------------------------------------------------------------------
@@ -385,7 +406,7 @@ class TestCachePerformance:
         calls_before = base_client.call_count
 
         for _ in range(N):
-            caching.get(f"/accounts/{alice_id}")
+            caching.get(f"/accounts/{alice_id}/profile")
 
         calls_after = base_client.call_count
         downstream_calls = calls_after - calls_before
@@ -394,39 +415,20 @@ class TestCachePerformance:
         assert caching.stats.hits   == N - 1  # rest were cache hits
         assert caching.stats.misses == 1      # only the first miss
 
-    def test_cache_reduces_calls_in_transfer_flow(
-        self, account_svc, alice_id, bob_id
-    ):
-        """
-        In a transfer, AccountService is called 4 times (GET x2, PATCH x2).
-        With caching, the second GET is served from cache.
+    def test_transfer_never_relies_on_the_cache(self, base_client, cache, alice_id, bob_id):
+        """A transfer decides on money: all four calls must reach the service."""
+        caching = CachingServiceClient(base_client, cache)
+        for account_id in (alice_id, bob_id):
+            caching.get(f"/accounts/{account_id}/profile")
+        calls_before = base_client.call_count
 
-        Without cache: 4 downstream calls per transfer
-        With cache:    3 downstream calls (1 GET from cache, 3 real)
-        """
-        registry = ServiceRegistry()
-        base     = registry.register("account-service", account_svc.handle)
-        cache    = InMemoryCache()
-        caching  = CachingServiceClient(base, cache, ttl=60)
-
-        # Pre-warm cache for alice
-        caching.get(f"/accounts/{alice_id}")   # MISS — now cached
-        calls_after_warmup = base.call_count   # = 1
-
-        tx_svc = TransactionMicroservice(caching)
-        tx_svc.handle(ServiceRequest(
+        response = TransactionMicroservice(caching).handle(ServiceRequest(
             "POST", "/transfers",
-            body={
-                "from_account_id": alice_id,
-                "to_account_id":   bob_id,
-                "amount": 300.0,
-            }
+            body={"from_account_id": alice_id, "to_account_id": bob_id, "amount": 300.0}
         ))
-
-        total_downstream = base.call_count
-        # warmup(1) + GET alice(HIT=0) + GET bob(MISS=1) + PATCH alice(1) + PATCH bob(1) = 4
-        assert total_downstream == calls_after_warmup + 3
-        assert caching.stats.hits >= 1   # at least one cache hit for alice
+        assert response.status_code == 200
+        assert base_client.call_count == calls_before + 4
+        assert caching.stats.hits == 0
 
 
 # ---------------------------------------------------------------------------
@@ -448,26 +450,14 @@ class TestCacheIntegration:
         assert resp.status_code == 200
         assert resp.body["from_balance_after"] == 1_600.0
 
-    def test_multiple_transfers_cache_set_and_invalidate(self, account_svc, alice_id, bob_id):
-        """
-        On each transfer: GET (miss → set) then PATCH (invalidate).
-        The profile is cached briefly between GET and PATCH.
-        Cache HITS occur only when reads happen before the next write.
-        This test verifies the cache is active (sets happen) even if
-        PATCH immediately invalidates (no net hits in this tight loop).
-        """
-        registry = ServiceRegistry()
-        base     = registry.register("account-service", account_svc.handle)
-        cached   = CachingServiceClient(base, InMemoryCache(), ttl=60)
-        tx_svc   = TransactionMicroservice(cached)
-
+    def test_successive_transfers_stay_exact(self, account_svc, alice_id, bob_id):
+        base   = ServiceRegistry().register("account-service", account_svc.handle)
+        cached = CachingServiceClient(base, InMemoryCache(), ttl=60)
+        tx_svc = TransactionMicroservice(cached)
         for _ in range(5):
             tx_svc.handle(ServiceRequest(
                 "POST", "/transfers",
                 body={"from_account_id": alice_id, "to_account_id": bob_id, "amount": 50.0}
             ))
-
-        # 5 transfers × 2 GETs = 10 sets (each GET populates cache)
-        # 5 transfers × 2 PATCHes = 10 deletes (each PATCH invalidates)
-        assert cached.stats.sets    == 10
-        assert cached.stats.deletes >= 10
+        assert base.get(f"/accounts/{alice_id}").body["balance"] == 1_750.0
+        assert base.get(f"/accounts/{bob_id}").body["balance"] == 1_250.0

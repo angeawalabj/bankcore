@@ -16,6 +16,7 @@ NOT responsible for:
 API surface (simulated HTTP):
   GET    /accounts          → list all accounts
   GET    /accounts/{id}     → get one account
+  GET    /accounts/{id}/profile → who and what kind, never the balance (cacheable)
   POST   /accounts          → create account
   PATCH  /accounts/{id}/balance → update balance (called by TransactionService)
   DELETE /accounts/{id}     → close account
@@ -78,6 +79,11 @@ class AccountService:
         if method == "GET" and path == "/accounts":
             return self._list_accounts(request)
 
+        # GET /accounts/{id}/profile
+        if method == "GET" and path.startswith("/accounts/") and path.endswith("/profile"):
+            account_id = path.split("/accounts/")[1].removesuffix("/profile")
+            return self._get_profile(account_id)
+
         # GET /accounts/{id}
         if method == "GET" and path.startswith("/accounts/") and "/balance" not in path:
             account_id = path.split("/accounts/")[1]
@@ -137,6 +143,19 @@ class AccountService:
         info["daily_limit"] = getattr(account, "daily_limit", None)   # None: no limit
         info["status"] = "CLOSED" if account_id in self._closed else "ACTIVE"
         return ServiceResponse(200, info)
+
+    def _get_profile(self, account_id: str) -> ServiceResponse:
+        """
+        What a caller may remember for a while (Day 17): nothing here is
+        ever used to decide whether money can move.
+        """
+        response = self._get_account(account_id)
+        if not response.ok:
+            return response
+        return ServiceResponse(200, {
+            name: response.body[name]
+            for name in ("account_id", "owner_name", "account_type", "created_at")
+        })
 
     def _create_account(self, request: ServiceRequest) -> ServiceResponse:
         body = request.body
