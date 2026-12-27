@@ -32,6 +32,9 @@ sys.path.insert(0, "/app")
 from bankcore.services.shared.service_client import (
     ServiceClient, ServiceRequest, ServiceResponse,
 )
+from bankcore.infrastructure.resilience.circuit_breaker import (
+    CircuitBreakerClient, CircuitState,
+)
 from bankcore.services.transaction_service.service import TransactionMicroservice
 from bankcore.config_manager import ConfigManager
 from bankcore.infrastructure.monitoring.tracer import TRACE_HEADER
@@ -76,8 +79,20 @@ def make_http_handler(base_url: str) -> callable:
 _account_service_url = os.environ.get("ACCOUNT_SERVICE_URL", "http://account-service:8001")
 _account_handler     = make_http_handler(_account_service_url)
 _account_client      = ServiceClient("account-service", _account_handler)
-_tx_service          = TransactionMicroservice(_account_client, ConfigManager.get_instance())
+_protected_client    = CircuitBreakerClient(
+    _account_client, failure_threshold=5, recovery_timeout=30.0,
+    on_state_change=lambda state: _show_circuit(state),
+)
+_tx_service          = TransactionMicroservice(_protected_client, ConfigManager.get_instance())
 _server              = None
+
+
+def _show_circuit(state: CircuitState) -> None:
+    """A circuit that trips must be seen: in the journal and in /metrics."""
+    print(f"[TransactionService] circuit to account-service: {state.name}")
+    _tx_service.observer.metrics.gauge("account_circuit_open").set(
+        0 if state is CircuitState.CLOSED else 1
+    )
 
 
 class TransactionServiceHandler(BaseHTTPRequestHandler):

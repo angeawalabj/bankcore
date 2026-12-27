@@ -191,6 +191,20 @@ class TestObservability:
         assert outputs[1].count(f"trace={number} ") == 3
 
 
+    def test_circuit_trips_when_accounts_are_gone(self, launcher, accounts):
+        process, a_url = accounts
+        _, t_url = launcher.start("transaction-service", ACCOUNT_SERVICE_URL=a_url)
+        process.kill()
+        process.wait()
+
+        def withdraw():
+            return call("POST", f"{t_url}/withdrawals", {"account_id": "A", "amount": 5})[1]["code"]
+
+        assert withdraw() == "NEEDS_ATTENTION"   # was sent, no answer
+        assert withdraw() == "CIRCUIT_OPEN"      # never left
+        assert call("GET", f"{t_url}/metrics")[1]["gauges"]["account_circuit_open"] == 1
+
+
 class TestRequests:
 
     def test_filters_reach_the_accounts(self, accounts):

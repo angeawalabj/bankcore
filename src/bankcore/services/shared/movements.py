@@ -32,17 +32,28 @@ def reverse(post: Post, account_id: str, operation_id: str) -> ServiceResponse:
     return _insist(post, f"/accounts/{account_id}/reversals", {"operation_id": operation_id})
 
 
+# Our own protections answered in place of the service: nothing was sent
+NEVER_SENT = {"CIRCUIT_OPEN", "BULKHEAD_FULL"}
+
+
 def is_uncertain(response: ServiceResponse) -> bool:
-    """A refusal (4xx) is an answer. A breakdown (5xx) tells us nothing."""
-    return response.status_code >= 500
+    """
+    A refusal (4xx) is an answer. A breakdown (5xx) tells us nothing —
+    unless we know that the request never left.
+    """
+    return response.status_code >= 500 and response.body.get("code") not in NEVER_SENT
 
 
 def _insist(post: Post, path: str, body: dict) -> ServiceResponse:
+    doubt = None   # an earlier attempt whose outcome is unknown
     for _ in range(ATTEMPTS):
         try:
             response = post(path, body)
         except Exception as error:
             response = ServiceResponse(503, {"error": str(error), "code": "SERVICE_ERROR"})
+        if response.body.get("code") in NEVER_SENT:
+            return doubt or response   # this one never left, but an earlier one may have
         if not is_uncertain(response):
-            break
-    return response
+            return response
+        doubt = response
+    return doubt
