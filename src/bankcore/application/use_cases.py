@@ -29,7 +29,7 @@ from bankcore.application.commands import (
     UseCaseResult,
 )
 from bankcore.application.pending_alerts import PendingAlerts
-from bankcore.application.ports import AccountRepositoryPort
+from bankcore.application.ports import AccountRepositoryPort, DuplicateAccountError
 from bankcore.application.unit_of_work import UnitOfWork
 from bankcore.interfaces import InterestBearing
 
@@ -255,7 +255,10 @@ class CreateAccountUseCase:
                 code="INITIAL_DEPOSIT_TOO_LOW",
             )
 
-        self._registry.save(account)
+        try:
+            self._registry.add(account)
+        except DuplicateAccountError as error:
+            return UseCaseResult.fail(str(error), code="DUPLICATE_ACCOUNT")
 
         # Publish account created event via alert system
         from bankcore.event_builder import EventBuilder

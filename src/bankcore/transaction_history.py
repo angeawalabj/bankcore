@@ -16,7 +16,8 @@ so all existing code continues to work without modification.
 from dataclasses import dataclass, field
 from datetime import date
 from typing import Optional
-import uuid
+
+from bankcore.domain.identifiers import new_id
 
 
 @dataclass(frozen=True)
@@ -80,7 +81,7 @@ class TransactionHistory:
         Called by Account after every successful deposit or withdrawal.
         """
         entry = TransactionRecord(
-            transaction_id=str(uuid.uuid4())[:8].upper(),
+            transaction_id=new_id(),
             amount=amount,
             description=description,
             date=date.today(),

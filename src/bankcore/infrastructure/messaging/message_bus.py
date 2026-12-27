@@ -26,11 +26,12 @@ Connection to Day 03 (Observer Pattern):
 from __future__ import annotations
 import fnmatch
 import threading
-import uuid
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Callable, Optional
+
+from bankcore.domain.identifiers import new_id
 
 
 # ---------------------------------------------------------------------------
@@ -47,7 +48,7 @@ class Message:
     """
     topic:       str
     payload:     dict
-    message_id:  str      = field(default_factory=lambda: str(uuid.uuid4())[:12].upper())
+    message_id:  str      = field(default_factory=new_id)
     published_at: datetime = field(default_factory=datetime.now)
     retry_count: int       = 0
     source:      str       = "unknown"

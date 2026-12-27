@@ -39,6 +39,8 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Mapping, Optional, Union
 
+from bankcore.domain.identifiers import new_id
+
 
 class AuditLogCorruptedError(Exception):
     """The file cannot be read, or changed behind our back."""
@@ -253,7 +255,7 @@ class ImmutableAuditLog:
         payload = json.loads(_as_json(payload))   # our own copy, as it will be read again
         with self._lock:
             content = {
-                "entry_id":   str(uuid.uuid4())[:12].upper(),
+                "entry_id":   new_id(),
                 "sequence":   len(self._entries) + 1,
                 "timestamp":  datetime.now(timezone.utc).isoformat(),
                 "event_type": event_type,

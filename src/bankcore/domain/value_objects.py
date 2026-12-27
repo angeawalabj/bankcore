@@ -158,5 +158,5 @@ class AccountId:
     @classmethod
     def generate(cls) -> "AccountId":
         """Generate a new unique AccountId."""
-        import uuid
-        return cls(str(uuid.uuid4())[:8].upper())
+        from bankcore.domain.identifiers import new_id
+        return cls(new_id())

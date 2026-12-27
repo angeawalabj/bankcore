@@ -21,11 +21,11 @@ Design decisions:
 
 from __future__ import annotations
 import sqlite3
-import uuid
 from datetime import date, datetime
 from typing import Optional, List
 
-from bankcore.application.ports import AccountRepositoryPort
+from bankcore.application.ports import AccountRepositoryPort, DuplicateAccountError
+from bankcore.domain.identifiers import new_id
 from bankcore.infrastructure.persistence.schema import create_schema, get_connection
 from bankcore.transaction_history import TransactionHistory, TransactionRecord
 
@@ -59,6 +59,29 @@ class SQLiteAccountRepository(AccountRepositoryPort):
         Insert or update an account row.
         Also ensures an owner row exists (auto-created if needed).
         """
+        self._write(account, """
+            ON CONFLICT(account_id) DO UPDATE SET
+                balance              = excluded.balance,
+                min_possible_balance = excluded.min_possible_balance,
+                interest_rate        = excluded.interest_rate,
+                daily_limit          = excluded.daily_limit,
+                updated_at           = excluded.updated_at
+        """)
+
+    def add(self, account) -> None:
+        """Insert a new account. The database itself refuses a taken number."""
+        if self.exists(account.account_id):
+            raise DuplicateAccountError(account.account_id)
+        try:
+            self._write(account)
+        except sqlite3.IntegrityError:
+            if self._autocommit:
+                self._conn.rollback()
+            if self.exists(account.account_id):   # taken since we looked
+                raise DuplicateAccountError(account.account_id) from None
+            raise
+
+    def _write(self, account, on_conflict: str = "") -> None:
         self._ensure_owner(account.owner_name)
 
         now = datetime.now().isoformat()
@@ -69,13 +92,7 @@ class SQLiteAccountRepository(AccountRepositoryPort):
                  min_possible_balance, interest_rate, daily_limit,
                  status, created_at, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?)
-            ON CONFLICT(account_id) DO UPDATE SET
-                balance              = excluded.balance,
-                min_possible_balance = excluded.min_possible_balance,
-                interest_rate        = excluded.interest_rate,
-                daily_limit          = excluded.daily_limit,
-                updated_at           = excluded.updated_at
-        """, (
+        """ + on_conflict, (
             account.account_id,
             self._owner_id(account.owner_name),
             account.account_type,
@@ -256,7 +273,7 @@ class SQLiteAccountRepository(AccountRepositoryPort):
         if existing:
             return existing
 
-        owner_id = str(uuid.uuid4())[:8].upper()
+        owner_id = new_id()
         now = datetime.now().isoformat()
         self._conn.execute(
             "INSERT INTO owner (owner_id, full_name, created_at, updated_at) VALUES (?, ?, ?, ?)",

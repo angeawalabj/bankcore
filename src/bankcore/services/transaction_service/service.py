@@ -29,6 +29,7 @@ import uuid
 from datetime import datetime
 from typing import Optional
 
+from bankcore.domain.identifiers import new_id
 from bankcore.services.shared.movements import is_uncertain, move, reverse
 from bankcore.services.shared.observer import RequestObserver
 from bankcore.services.shared.service_client import (
@@ -200,7 +201,7 @@ class TransactionMicroservice:
             return refusal
 
         # Steps 3 and 4: move the money
-        tx_id = f"TX-{str(uuid.uuid4())[:8].upper()}"
+        tx_id = f"TX-{new_id()}"
         done, failure = self._move_both(tx_id, from_id, to_id, amount)
         if failure:
             return failure
@@ -305,7 +306,7 @@ class TransactionMicroservice:
         if failure:
             return failure
 
-        tx_id = f"TX-{str(uuid.uuid4())[:8].upper()}"
+        tx_id = f"TX-{new_id()}"
         self._log.append({
             "tx_id":       tx_id,
             "type":        "DEPOSIT",
@@ -347,7 +348,7 @@ class TransactionMicroservice:
         if failure:
             return failure
 
-        tx_id = f"TX-{str(uuid.uuid4())[:8].upper()}"
+        tx_id = f"TX-{new_id()}"
         self._log.append({
             "tx_id":        tx_id,
             "type":         "WITHDRAWAL",

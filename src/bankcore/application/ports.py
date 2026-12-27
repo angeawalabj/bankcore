@@ -26,6 +26,13 @@ if TYPE_CHECKING:
     from bankcore.domain.domain_events import DomainEvent
 
 
+class DuplicateAccountError(Exception):
+    """A new account arrived with a number that is already taken."""
+
+    def __init__(self, account_id: str) -> None:
+        super().__init__(f"Account {account_id} already exists.")
+
+
 class AccountRepositoryPort(ABC):
     """
     Port: what the Application layer needs to persist accounts.
@@ -40,6 +47,15 @@ class AccountRepositoryPort(ABC):
     @abstractmethod
     def save(self, account: "Account") -> None:
         """Persist or update an account."""
+
+    def add(self, account: "Account") -> None:
+        """
+        Persist a NEW account. Raises DuplicateAccountError if its number is
+        taken: save() would silently replace someone else's account.
+        """
+        if self.exists(account.account_id):
+            raise DuplicateAccountError(account.account_id)
+        self.save(account)
 
     @abstractmethod
     def find_by_id(self, account_id: str) -> Optional["Account"]:

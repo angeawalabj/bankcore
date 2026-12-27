@@ -5,13 +5,13 @@ Day 06 SRP update: TransactionHistory extracted from Account.
 Account's single responsibility: enforce business rules for money movement.
 """
 
-import uuid
 from abc import ABC, abstractmethod
 from datetime import date
 from typing import Optional
 
 from bankcore.domain.amounts import is_positive_amount, is_valid_balance
 from bankcore.transaction_history import TransactionHistory
+from bankcore.domain.identifiers import new_id
 from bankcore.interfaces import Readable, Transactable
 
 
@@ -25,7 +25,7 @@ class Account(Readable, Transactable, ABC):
         if not is_valid_balance(initial_deposit) or initial_deposit < 0:
             raise ValueError("Initial deposit must be a number, zero or more.")
 
-        self.account_id: str  = str(uuid.uuid4())[:8].upper()
+        self.account_id: str  = new_id()
         self.owner_name: str  = owner_name
         self._balance: float  = initial_deposit
         self.created_at: date = date.today()

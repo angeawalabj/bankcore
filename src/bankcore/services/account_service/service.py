@@ -101,7 +101,8 @@ class AccountService:
 
         # POST /accounts
         if method == "POST" and path == "/accounts":
-            return self._create_account(request)
+            with self._lock:
+                return self._create_account(request)
 
         # POST /accounts/{id}/movements and /reversals
         match = re.fullmatch(r"/accounts/([^/]+)/(movements|reversals)", path)

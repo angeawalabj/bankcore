@@ -24,7 +24,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
-from uuid import uuid4
+from bankcore.domain.identifiers import new_id
 
 from bankcore.domain.value_objects import Money, AccountId
 
@@ -40,7 +40,7 @@ class DomainEvent:
       - aggregate_id: which entity produced this event
     """
     aggregate_id: AccountId
-    event_id:     str      = field(default_factory=lambda: str(uuid4())[:8].upper())
+    event_id:     str      = field(default_factory=new_id)
     occurred_at:  datetime = field(default_factory=datetime.now)
 
     @property
