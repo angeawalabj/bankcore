@@ -595,6 +595,41 @@ PYTHONPATH=src python -m pytest tests/test_transaction_pipeline.py
 
 ---
 
+## Cinq patterns, et après ?
+
+Vous venez de terminer la semaine des design patterns. Il n'en existe pas
+seulement cinq : le livre qui les a rendus célèbres, paru en 1994, en décrit
+**23**. Alors, à quoi servent-ils tous ?
+
+Un design pattern est une solution connue à un problème qui revient souvent. Ce
+n'est pas du code à recopier, mais une idée à adapter, et un nom que toute
+l'équipe comprend. Dire « mets un Observer ici » évite dix minutes d'explication.
+
+Derrière les 23, il y a une même question :
+
+> **Qu'est-ce qui risque de changer, et comment éviter que ce changement se
+> répande partout ?**
+
+Chaque pattern y répond pour un cas précis :
+
+| Jour | Pattern | Ce qui change | La question à laquelle il répond |
+|---|---|---|---|
+| 1 | Singleton | Une valeur partagée | Comment être sûr que tous utilisent la même ? |
+| 2 | Factory | Le type d'objet à créer | Qui décide quel objet fabriquer ? |
+| 3 | Observer | Ceux qui veulent réagir | Comment prévenir sans connaître tout le monde ? |
+| 4 | Strategy | La façon de calculer | Comment remplacer une méthode par une autre ? |
+| 5 | Decorator | Ce qu'on ajoute autour | Comment compléter une opération sans la modifier ? |
+
+Si rien ne risque de changer, vous n'avez pas besoin de pattern. C'est même le
+premier signe d'un pattern inutile.
+
+Et les autres ? Plusieurs se cachent déjà dans BankCore, et certains, comme la
+Saga ou le Circuit Breaker, sont apparus plus tard, avec les systèmes répartis.
+Ils sont tous présentés, avec leur question, dans la
+[carte des design patterns](../design-patterns.md).
+
+---
+
 ## La suite
 
 Une configuration partagée, plusieurs comptes, des alertes, des tarifs et des

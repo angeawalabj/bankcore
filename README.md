@@ -123,6 +123,8 @@ curl -X POST http://localhost:8001/accounts \
 - [Jour 4 : Strategy](docs/jour-04/README.md), changer le calcul des frais
 - [Jour 5 : Decorator](docs/jour-05/README.md), composer le traitement d'une transaction
 
+Pour situer ces cinq patterns parmi tous les autres : [la carte des design patterns](docs/design-patterns.md).
+
 ### Principes SOLID
 - [Jour 6 : Single Responsibility](docs/jour-06/README.md)
 - [Jour 7 : Open/Closed](docs/jour-07/README.md)
