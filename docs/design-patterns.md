@@ -83,6 +83,9 @@ Un **pattern** est une solution. Un **principe** aide à juger si une solution e
 bonne. Les principes SOLID, étudiés à partir du [jour 6](jour-06/README.md),
 expliquent pourquoi ces patterns fonctionnent.
 
+Une **architecture**, enfin, organise l'ensemble du système. Elles ont leur propre
+page : la [carte des architectures](architectures.md).
+
 ## Avant d'en utiliser un
 
 1. **Quel changement ai-je déjà vu arriver ?** S'il est seulement imaginaire,

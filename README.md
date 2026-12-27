@@ -132,12 +132,14 @@ Pour situer ces cinq patterns parmi tous les autres : [la carte des design patte
 - [Jour 9 : Interface Segregation](docs/jour-09/README.md)
 - [Jour 10 : Dependency Inversion](docs/jour-10/README.md)
 
-### Architectures logicielles
+### Architecture et données
 - [Jour 11 : architecture en couches](docs/jour-11/README.md)
 - [Jour 12 : Clean Architecture](docs/jour-12/README.md)
 - [Jour 13 : modélisation de base de données](docs/jour-13/README.md)
 - [Jour 14 : Repository et Unit of Work](docs/jour-14/README.md)
 - [Jour 15 : architecture hexagonale](docs/jour-15/README.md)
+
+Pour situer ces architectures parmi toutes les autres : [la carte des architectures](docs/architectures.md).
 
 ### Microservices et exploitation
 - [Jour 16 : microservices](docs/jour-16/README.md)
