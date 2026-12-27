@@ -299,7 +299,7 @@ ne servir à rien pendant des années.
 
 La première version de ce cache portait un commentaire en majuscules : « ne JAMAIS garder le
 solde ». Elle le gardait pourtant. La réponse mise de côté était la fiche entière, solde
-compris, et BankCore a vécu exactement l'histoire de nos deux guichets.
+compris. Une fois branché, ce cache aurait rejoué l'histoire de nos deux guichets.
 
 Un test s'appelait même « le solde est toujours à jour ». Il lisait le solde, le modifiait
 ailleurs, le relisait... puis vérifiait la **première** lecture. Il était vert depuis le
