@@ -21,7 +21,7 @@ sys.path.insert(0, "src")
 
 from bankcore.config_manager import ConfigManager
 from bankcore.account_factory import AccountFactory
-from bankcore.alert_system import AlertSystem
+from bankcore.alert_system import AlertObserver, AlertSystem
 from bankcore.account_type_registry import AccountTypeRegistry
 from bankcore.transaction_service import TransactionService
 from bankcore.account_config import AccountConfigResolver
@@ -29,8 +29,9 @@ from bankcore.protocols import (
     ConfigProtocol, AlertProtocol,
     FakeConfig, SpyAlertSystem,
 )
-from bankcore.container import BankContainer
-from bankcore.events import EventType
+from bankcore.container import BankContainer, BankCoreContainer
+from bankcore.event_builder import EventBuilder
+from bankcore.events import BankEvent, EventType
 from bankcore.fee_calculator import FeeCalculator
 from bankcore.fee_strategy import ZeroFeeStrategy
 
@@ -159,6 +160,22 @@ class TestTransactionServiceDIP:
 
         service.withdraw(alice, 200.0)
         assert spy.was_published(EventType.WITHDRAWAL)
+
+    def test_transaction_service_uses_injected_event_builder(self):
+        class BranchEventBuilder(EventBuilder):
+            """Tags every event with the branch that produced it."""
+
+            @staticmethod
+            def deposit_event(account, amount):
+                return BankEvent(EventType.DEPOSIT, account.account_id, amount,
+                                 metadata={"branch": "Lyon"})
+
+        spy     = SpyAlertSystem()
+        service = TransactionService(config=FakeConfig(), alert_system=spy,
+                                     event_builder=BranchEventBuilder())
+        service.deposit(AccountFactory.create("current", "Alice", 0.0), 50.0)
+
+        assert spy.events[0].metadata == {"branch": "Lyon"}
 
     def test_no_global_state_accessed_with_full_injection(self):
         """
@@ -290,6 +307,49 @@ class TestBankContainer:
         result = pipeline.transfer(alice, bob, 100.0)
         # 100 > 50 limit → should be rejected
         assert result["success"] is False
+
+    @pytest.mark.parametrize("container_class", [BankContainer, BankCoreContainer])
+    def test_pipeline_accepts_injected_limit_above_default(self, container_class):
+        """A limit HIGHER than the global one proves no layer reads the Singleton."""
+        config    = FakeConfig({"limits.max_transfer_amount": 100_000.0})
+        container = container_class(config=config, alert_system=SpyAlertSystem())
+        build     = getattr(container, "build_pipeline", None) or container.transaction_pipeline
+        pipeline  = build(log=False, apply_fees=False)
+
+        # Savings accounts have no withdrawal limit of their own
+        client = AccountFactory.create("savings", "Client", 200_000.0)
+        other  = AccountFactory.create("savings", "Other", 100.0)
+
+        assert pipeline.transfer(client, other, 60_000.0)["success"] is True
+
+    def test_pipeline_rate_limit_uses_injected_config(self):
+        config    = FakeConfig({"limits.max_daily_transactions": 1})
+        container = BankContainer(config=config, alert_system=SpyAlertSystem())
+        pipeline  = container.build_pipeline(log=False, apply_fees=False)
+        alice     = AccountFactory.create("current", "Alice", 1_000.0)
+
+        assert pipeline.deposit(alice, 10.0)["success"] is True
+        assert pipeline.deposit(alice, 10.0)["success"] is False
+
+    @pytest.mark.parametrize("container_class", [BankContainer, BankCoreContainer])
+    def test_fee_events_go_to_injected_alert_system_only(self, container_class):
+        """Two banks in one program must not share their fee announcements."""
+        spy, global_events = SpyAlertSystem(), []
+
+        class Recorder(AlertObserver):
+            def on_event(self, event):
+                global_events.append(event)
+
+        AlertSystem.get_instance().subscribe_all(Recorder())
+        container = container_class(config=FakeConfig(), alert_system=spy)
+        build     = getattr(container, "build_pipeline", None) or container.transaction_pipeline
+
+        alice = AccountFactory.create("current", "Alice", 1_000.0)
+        bob   = AccountFactory.create("current", "Bob", 0.0)
+        build(log=False).transfer(alice, bob, 100.0)
+
+        assert spy.was_published(EventType.FEE_APPLIED)
+        assert global_events == []
 
     def test_build_with_override_config(self):
         custom    = FakeConfig({"limits.max_transfer_amount": 999.0})

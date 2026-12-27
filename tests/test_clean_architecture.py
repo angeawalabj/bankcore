@@ -518,3 +518,83 @@ class TestCleanArchitectureLayerIsolation:
         assert r1.data["owner_name"] == r2.data["owner_name"]
         assert r1.data["account_type"] == r2.data["account_type"]
         assert r1.data["initial_balance"] == r2.data["initial_balance"]
+
+    @pytest.mark.parametrize("layer", ["domain", "application"])
+    def test_inner_layers_never_import_outer_layers(self, layer):
+        """
+        Every file of the inner circles is checked, not just ports.py.
+        Imports hidden inside functions count too.
+        """
+        import ast
+        from pathlib import Path
+        import bankcore
+
+        outer = ["bankcore.infrastructure", "bankcore.presentation"]
+        if layer == "domain":
+            outer.append("bankcore.application")
+
+        root = Path(bankcore.__file__).parent
+        files = sorted((root / layer).rglob("*.py"))
+        assert files, f"No file found in {layer}"
+
+        violations = []
+        for path in files:
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if isinstance(node, ast.ImportFrom):
+                    names = [node.module or ""]
+                elif isinstance(node, ast.Import):
+                    names = [alias.name for alias in node.names]
+                else:
+                    continue
+                violations += [
+                    f"{path.relative_to(root)}:{node.lineno} -> {name}"
+                    for name in names if name.startswith(tuple(outer))
+                ]
+        assert violations == []
+
+
+# ---------------------------------------------------------------------------
+# MetricsPort — the Application counts, it does not know who keeps the count
+# ---------------------------------------------------------------------------
+
+class TestMetricsPort:
+
+    def test_use_cases_report_to_the_injected_metrics(self):
+        from bankcore.application.ports import MetricsPort
+        from bankcore.infrastructure.monitoring.metrics import MetricsRegistry
+
+        class SpyMetrics(MetricsPort):
+            def __init__(self):
+                self.counted = []
+                self.observed = []
+
+            def increment(self, name):
+                self.counted.append(name)
+
+            def observe(self, name, value):
+                self.observed.append(name)
+
+        spy = SpyMetrics()
+        before = MetricsRegistry.get_instance().snapshot()
+        app = BankApplicationService(BankContainer(
+            config=FakeConfig(), alert_system=SpyAlertSystem(), metrics=spy,
+        ))
+        alice = app.create_account(
+            CreateAccountCommand("Alice", "current", 500.0, "t")).data["account_id"]
+        bob = app.create_account(
+            CreateAccountCommand("Bob", "current", 200.0, "t")).data["account_id"]
+
+        app.deposit(DepositCommand(alice, 50.0, "t"))
+        app.transfer(TransferCommand(alice, bob, 100.0, "t"))
+        app.transfer(TransferCommand(alice, "GHOST", 100.0, "t"))
+
+        assert spy.counted == [
+            "deposits_total", "transfers_total", "transfers_refused_total",
+        ]
+        assert spy.observed == ["transfer_latency_ms", "transfer_amount_eur"]
+        assert MetricsRegistry.get_instance().snapshot() == before
+
+    def test_metrics_registry_implements_the_port(self):
+        from bankcore.application.ports import MetricsPort
+        from bankcore.infrastructure.monitoring.metrics import MetricsRegistry
+        assert isinstance(MetricsRegistry.get_instance(), MetricsPort)

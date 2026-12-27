@@ -1,0 +1,10 @@
+# What the images never need
+.git
+env
+.venv
+venv
+docs
+tests
+**/__pycache__
+**/*.pyc
+*.db

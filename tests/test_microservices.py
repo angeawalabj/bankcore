@@ -251,21 +251,28 @@ class TestAccountService:
         assert resp.body["count"] == 1
         assert resp.body["accounts"][0]["account_type"] == "savings"
 
-    def test_update_balance(self, account_svc, alice_id):
-        resp = account_svc.handle(ServiceRequest(
-            "PATCH", f"/accounts/{alice_id}/balance",
-            body={"balance": 1_500.0}
-        ))
-        assert resp.status_code == 200
-        assert resp.body["balance"] == 1_500.0
+    def test_movements_change_the_balance(self, account_svc, alice_id):
+        for amount, balance in ((-500.0, 1_500.0), (200.0, 1_700.0)):
+            resp = account_svc.handle(ServiceRequest(
+                "POST", f"/accounts/{alice_id}/movements",
+                body={"amount": amount, "operation_id": f"op{amount}"}
+            ))
+            assert resp.status_code == 200
+            assert resp.body["balance"] == balance
 
-    def test_update_balance_below_minimum_fails(self, account_svc, alice_id):
+    def test_debit_below_minimum_fails(self, account_svc, alice_id):
         resp = account_svc.handle(ServiceRequest(
-            "PATCH", f"/accounts/{alice_id}/balance",
-            body={"balance": -500.0}   # below min_possible_balance=0 for current
+            "POST", f"/accounts/{alice_id}/movements",
+            body={"amount": -2_000.01, "operation_id": "op"}
         ))
         assert resp.status_code == 422
-        assert resp.body["code"] == "BALANCE_BELOW_MINIMUM"
+        assert resp.body["code"] == "INSUFFICIENT_FUNDS"
+
+    def test_nobody_can_dictate_a_balance(self, account_svc, alice_id):
+        resp = account_svc.handle(ServiceRequest(
+            "PATCH", f"/accounts/{alice_id}/balance", body={"balance": 1_000_000.0}
+        ))
+        assert resp.status_code == 404
 
     def test_create_invalid_type_returns_422(self, account_svc):
         resp = account_svc.handle(ServiceRequest(
@@ -359,8 +366,8 @@ class TestInterServiceCommunication:
             body={"from_account_id": alice_id, "to_account_id": bob_id, "amount": 500.0}
         ))
         calls_after = tx_svc.account_client.call_count
-        # Should have called: GET alice, GET bob, PATCH alice, PATCH bob = 4 calls
-        assert calls_after - calls_before == 4
+        # Can Bob receive money? Debit Alice. Credit Bob.
+        assert calls_after - calls_before == 3
 
     def test_successful_transfer(self, tx_svc, account_svc, alice_id, bob_id):
         resp = tx_svc.handle(ServiceRequest(
@@ -476,3 +483,129 @@ class TestDataIsolation:
         assert ts1.transaction_log is not ts2.transaction_log
         assert ts1.transaction_log.count() == 0
         assert ts2.transaction_log.count() == 0
+
+
+# ---------------------------------------------------------------------------
+# Rules that must survive the split
+# ---------------------------------------------------------------------------
+
+class TestRulesSurviveTheSplit:
+    """What the single program refused, the two services must refuse too."""
+
+    @staticmethod
+    def _post(service, path, **body):
+        return service.handle(ServiceRequest("POST", path, body=body))
+
+    @staticmethod
+    def _account(account_svc, account_id):
+        return account_svc.handle(ServiceRequest("GET", f"/accounts/{account_id}")).body
+
+    def _open(self, account_svc, account_type, deposit):
+        return self._post(account_svc, "/accounts", owner_name="Carla",
+                          account_type=account_type,
+                          initial_deposit=deposit).body["account_id"]
+
+    def _close(self, account_svc, account_id):
+        return account_svc.handle(ServiceRequest("DELETE", f"/accounts/{account_id}"))
+
+    def test_transfer_to_the_same_account_creates_no_money(
+        self, account_svc, tx_svc, alice_id):
+        response = self._post(tx_svc, "/transfers", from_account_id=alice_id,
+                              to_account_id=alice_id, amount=100.0)
+        assert response.status_code == 422
+        assert self._account(account_svc, alice_id)["balance"] == 2_000.0
+        assert tx_svc.transaction_log.count() == 0
+
+    @pytest.mark.parametrize("account_type, limit", [("current", 10_000.0), ("pro", 50_000.0)])
+    def test_account_limit_applies(self, account_svc, tx_svc, bob_id, account_type, limit):
+        source = self._open(account_svc, account_type, 200_000.0)
+        for path in ("/transfers", "/withdrawals"):
+            body = {"account_id": source, "from_account_id": source, "to_account_id": bob_id}
+            refused = self._post(tx_svc, path, amount=limit + 1, **body)
+            assert refused.status_code == 422
+            assert refused.body["code"] == "LIMIT_EXCEEDED"
+            assert self._post(tx_svc, path, amount=limit, **body).status_code == 200
+
+    def test_savings_have_no_account_limit(self, account_svc, tx_svc):
+        savings = self._open(account_svc, "savings", 30_000.0)
+        assert self._post(tx_svc, "/withdrawals", account_id=savings,
+                          amount=20_000.0).status_code == 200
+
+    def test_closed_account_accepts_nothing(self, account_svc, tx_svc, alice_id):
+        closed = self._open(account_svc, "current", 0.0)
+        assert self._close(account_svc, closed).status_code == 200
+        assert self._account(account_svc, closed)["status"] == "CLOSED"
+
+        for path in ("/deposits", "/transfers"):
+            response = self._post(tx_svc, path, account_id=closed,
+                                  from_account_id=alice_id, to_account_id=closed, amount=50.0)
+            assert response.status_code == 422
+            assert response.body["code"] == "ACCOUNT_CLOSED"
+        assert self._account(account_svc, alice_id)["balance"] == 2_000.0
+
+        patched = account_svc.handle(ServiceRequest(
+            "POST", f"/accounts/{closed}/movements", body={"amount": 10.0, "operation_id": "op"}))
+        assert patched.body["code"] == "ACCOUNT_CLOSED"
+
+        listed = account_svc.handle(ServiceRequest("GET", "/accounts")).body["accounts"]
+        assert closed not in [a["account_id"] for a in listed]
+
+    def test_account_with_money_cannot_be_closed(self, account_svc, alice_id):
+        response = self._close(account_svc, alice_id)
+        assert response.status_code == 422
+        assert response.body["code"] == "ACCOUNT_NOT_EMPTY"
+        assert self._account(account_svc, alice_id)["status"] == "ACTIVE"
+
+    def test_closing_twice_is_harmless(self, account_svc):
+        account_id = self._open(account_svc, "current", 0.0)
+        assert self._close(account_svc, account_id).status_code == 200
+        assert self._close(account_svc, account_id).status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# Day 19: closing an account, whatever the storage
+# ---------------------------------------------------------------------------
+
+class TestClosingInBothRepositories:
+
+    @pytest.fixture(params=["memory", "sqlite"])
+    def repo(self, request):
+        from bankcore.infrastructure.persistence.in_memory_repository import InMemoryAccountRepository
+        from bankcore.infrastructure.persistence.schema import get_connection
+        from bankcore.infrastructure.persistence.sqlite_repository import SQLiteAccountRepository
+        if request.param == "memory":
+            yield InMemoryAccountRepository()
+            return
+        conn = get_connection()
+        yield SQLiteAccountRepository(conn)
+        conn.close()
+
+    def test_closed_account_is_kept_but_no_longer_listed(self, repo):
+        service = AccountService(repo)
+        body = {"owner_name": "Alice", "initial_deposit": 0}
+        account_id = service.handle(ServiceRequest("POST", "/accounts", body)).body["account_id"]
+        assert not repo.is_closed(account_id)
+
+        service.handle(ServiceRequest("DELETE", f"/accounts/{account_id}"))
+
+        assert repo.is_closed(account_id)
+        assert repo.find_by_id(account_id) is not None
+        assert (repo.count(), repo.find_all(), repo.find().total) == (0, [], 0)
+        assert repo.find_by_owner("Alice") == []
+
+
+class TestDatabaseAddress:
+
+    @pytest.mark.parametrize("url, path", [
+        ("sqlite:///bankcore.db", "bankcore.db"),
+        ("sqlite:////app/data/accounts.db", "/app/data/accounts.db"),
+    ])
+    def test_path(self, url, path):
+        from bankcore.infrastructure.persistence.schema import path_from_url
+        assert path_from_url(url) == path
+
+    @pytest.mark.parametrize("url", ["postgres://bank", "sqlite:///", "bank.db"])
+    def test_unknown_address_is_refused(self, url):
+        from bankcore.infrastructure.persistence.schema import path_from_url
+        with pytest.raises(ValueError):
+            path_from_url(url)

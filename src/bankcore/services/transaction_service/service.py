@@ -29,10 +29,15 @@ import uuid
 from datetime import datetime
 from typing import Optional
 
+from bankcore.domain.identifiers import new_id
+from bankcore.services.shared.movements import is_uncertain, move, reverse
+from bankcore.services.shared.observer import RequestObserver
 from bankcore.services.shared.service_client import (
     ServiceClient, ServiceRequest, ServiceResponse,
 )
+from bankcore.domain.amounts import is_positive_amount
 from bankcore.config_manager import ConfigManager
+from bankcore.infrastructure.messaging.consumers import Topics
 from bankcore.protocols import FakeConfig
 
 
@@ -75,21 +80,51 @@ class TransactionMicroservice:
 
     SERVICE_NAME = "transaction-service"
 
-    def __init__(self, account_client: ServiceClient, config: FakeConfig = None) -> None:
+    def __init__(
+        self,
+        account_client: ServiceClient,
+        config: FakeConfig = None,
+        bus=None,
+    ) -> None:
         self._accounts = account_client
         self._log      = TransactionLog()
         self._config   = config or FakeConfig()
+        self.observer  = RequestObserver(self.SERVICE_NAME)
+        self._bus      = bus   # Day 18: without a bus, nothing is published
 
     # ------------------------------------------------------------------
     # HTTP-style router
     # ------------------------------------------------------------------
 
     def handle(self, request: ServiceRequest) -> ServiceResponse:
+        """Answer a request, and note how it went (Day 20)."""
+        response  = self.observer.handle(request, self._route)
+        operation = request.path.strip("/")
+        if request.method.upper() == "POST" and operation in self._OPERATIONS:
+            self._count(operation, request, response)
+        return response
+
+    _OPERATIONS = ("transfers", "deposits", "withdrawals")
+
+    def _count(self, operation: str, request: ServiceRequest, response: ServiceResponse) -> None:
+        metrics = self.observer.metrics
+        if response.ok:
+            metrics.increment(f"{operation}_total")
+            metrics.observe(f"{operation}_amount_eur", float(request.body["amount"]))
+        elif response.status_code >= 500:
+            metrics.increment(f"{operation}_failed_total")
+        else:
+            metrics.increment(f"{operation}_refused_total")
+
+    def _route(self, request: ServiceRequest) -> ServiceResponse:
         method = request.method.upper()
         path   = request.path.rstrip("/")
 
         if method == "POST" and path == "/transfers":
-            return self._transfer(request)
+            response = self._transfer(request)
+            if not response.ok:
+                self._publish_refusal(request.body, response)
+            return response
 
         if method == "POST" and path == "/deposits":
             return self._deposit(request)
@@ -116,11 +151,12 @@ class TransactionMicroservice:
 
         Flow (sequence diagram in docs/jour-16/README.md):
           1. Validate request body
-          2. Load both accounts from AccountService
-          3. Validate business rules (balance, limits)
-          4. Update both balances via AccountService PATCH
+          2. Check that the destination can receive money (costs nothing)
+          3. Ask AccountService to debit the source: it applies its rules
+          4. Ask it to credit the destination; undo everything on failure
           5. Log transaction record
-          6. Return result
+          6. Publish what happened (Day 18)
+          7. Return result
         """
         body = request.body
         from_id = body.get("from_account_id", "")
@@ -133,12 +169,17 @@ class TransactionMicroservice:
                 "error": "from_account_id and to_account_id are required.",
                 "code":  "VALIDATION_ERROR",
             })
+        if from_id == to_id:
+            return ServiceResponse(422, {
+                "error": "Source and destination accounts must differ.",
+                "code":  "VALIDATION_ERROR",
+            })
         try:
             amount = float(amount)
         except (ValueError, TypeError):
             return ServiceResponse(422, {"error": "Invalid amount.", "code": "VALIDATION_ERROR"})
 
-        if amount <= 0:
+        if not is_positive_amount(amount):
             return ServiceResponse(422, {
                 "error": "Amount must be positive.",
                 "code": "VALIDATION_ERROR",
@@ -151,59 +192,22 @@ class TransactionMicroservice:
                 "code": "LIMIT_EXCEEDED",
             })
 
-        # Step 2: Load accounts from AccountService
-        from_resp = self._accounts.get(f"/accounts/{from_id}")
-        if not from_resp.ok:
-            return ServiceResponse(from_resp.status_code, from_resp.body)
-
+        # Step 2: Start with what costs nothing and undoes nothing
         to_resp = self._accounts.get(f"/accounts/{to_id}")
         if not to_resp.ok:
             return ServiceResponse(to_resp.status_code, to_resp.body)
+        refusal = self._refuse_if_closed(to_resp.body)
+        if refusal:
+            return refusal
 
-        from_account = from_resp.body
-        to_account   = to_resp.body
-
-        # Step 3: Validate business rules
-        from_balance = from_account.get("balance", 0)
-        min_balance  = from_account.get("min_possible_balance", 0)
-
-        if from_balance - amount < min_balance:
-            return ServiceResponse(422, {
-                "error": (
-                    f"Insufficient funds. Balance: {from_balance:.2f}, "
-                    f"required: {amount:.2f}, minimum: {min_balance:.2f}."
-                ),
-                "code": "INSUFFICIENT_FUNDS",
-            })
-
-        # Step 4: Update balances via AccountService
-        new_from = from_balance - amount
-        new_to   = to_account.get("balance", 0) + amount
-
-        patch_from = self._accounts.patch(
-            f"/accounts/{from_id}/balance", {"balance": new_from}
-        )
-        if not patch_from.ok:
-            return ServiceResponse(patch_from.status_code, {
-                "error": "Failed to debit source account.",
-                "details": patch_from.body,
-            })
-
-        patch_to = self._accounts.patch(
-            f"/accounts/{to_id}/balance", {"balance": new_to}
-        )
-        if not patch_to.ok:
-            # Rollback: restore source account
-            self._accounts.patch(
-                f"/accounts/{from_id}/balance", {"balance": from_balance}
-            )
-            return ServiceResponse(patch_to.status_code, {
-                "error": "Failed to credit destination. Transfer reversed.",
-                "details": patch_to.body,
-            })
+        # Steps 3 and 4: move the money
+        tx_id = f"TX-{new_id()}"
+        done, failure = self._move_both(tx_id, from_id, to_id, amount)
+        if failure:
+            return failure
+        new_from, new_to = done
 
         # Step 5: Log the transaction
-        tx_id = f"TX-{str(uuid.uuid4())[:8].upper()}"
         self._log.append({
             "tx_id":           tx_id,
             "type":            "TRANSFER",
@@ -215,7 +219,19 @@ class TransactionMicroservice:
             "initiated_by":    body.get("initiated_by", "api"),
         })
 
-        # Step 6: Return result
+        # Step 6: Tell whoever is interested — the money has already moved
+        self._publish(Topics.TRANSFER_COMPLETED, {
+            "tx_id": tx_id,
+            "from_account_id": from_id,
+            "to_account_id":   to_id,
+            "amount":          amount,
+            "from_balance_after": new_from,
+            "to_balance_after":   new_to,
+        })
+        self._publish_balance(from_id, new_from)
+        self._publish_balance(to_id, new_to)
+
+        # Step 7: Return result
         return ServiceResponse(200, {
             "tx_id":             tx_id,
             "success":           True,
@@ -224,6 +240,52 @@ class TransactionMicroservice:
             "amount":            amount,
             "from_balance_after": new_from,
             "to_balance_after":   new_to,
+        })
+
+    def _move_both(self, tx_id: str, from_id: str, to_id: str, amount: float):
+        """
+        Debit then credit. Returns ((balance, balance), None), or
+        (None, failure) once everything has been undone.
+        """
+        reference   = uuid.uuid4().hex
+        debit_id    = f"{reference}-debit"
+        credit_id   = f"{reference}-credit"
+        post        = self._accounts.post
+
+        debit = move(post, from_id, -amount, debit_id, f"Transfer {tx_id}")
+        if not debit.ok:
+            # No answer: the money may have left. A refusal: it has not.
+            undone = not is_uncertain(debit) or reverse(post, from_id, debit_id).ok
+            return None, self._failed(tx_id, debit, undone)
+
+        credit = move(post, to_id, amount, credit_id, f"Transfer {tx_id}")
+        if not credit.ok:
+            undone = not is_uncertain(credit) or reverse(post, to_id, credit_id).ok
+            # Give Alice her money back only if Bob is sure not to have it
+            undone = undone and reverse(post, from_id, debit_id).ok
+            return None, self._failed(tx_id, credit, undone)
+
+        return (debit.body["balance"], credit.body["balance"]), None
+
+    def _move_one(self, account_id: str, amount: float, description: str):
+        """One movement. Returns (new balance, None) or (None, failure)."""
+        operation_id = uuid.uuid4().hex
+        response = move(self._accounts.post, account_id, amount, operation_id, description)
+        if response.ok:
+            return response.body["balance"], None
+        undone = (
+            not is_uncertain(response)
+            or reverse(self._accounts.post, account_id, operation_id).ok
+        )
+        return None, self._failed(operation_id, response, undone)
+
+    @staticmethod
+    def _failed(reference: str, response: ServiceResponse, undone: bool) -> ServiceResponse:
+        if undone:
+            return ServiceResponse(response.status_code, response.body)
+        return ServiceResponse(503, {
+            "error": f"Operation {reference} was interrupted and must be checked by hand.",
+            "code":  "NEEDS_ATTENTION",
         })
 
     def _deposit(self, request: ServiceRequest) -> ServiceResponse:
@@ -237,23 +299,14 @@ class TransactionMicroservice:
             amount = float(amount)
         except (ValueError, TypeError):
             return ServiceResponse(422, {"error": "Invalid amount.", "code": "VALIDATION_ERROR"})
-        if amount <= 0:
+        if not is_positive_amount(amount):
             return ServiceResponse(422, {"error": "Amount must be positive.", "code": "VALIDATION_ERROR"})
 
-        # Load account
-        resp = self._accounts.get(f"/accounts/{account_id}")
-        if not resp.ok:
-            return ServiceResponse(resp.status_code, resp.body)
+        new_balance, failure = self._move_one(account_id, amount, "Deposit")
+        if failure:
+            return failure
 
-        new_balance = resp.body.get("balance", 0) + amount
-
-        patch = self._accounts.patch(
-            f"/accounts/{account_id}/balance", {"balance": new_balance}
-        )
-        if not patch.ok:
-            return ServiceResponse(patch.status_code, {"error": "Failed to update balance."})
-
-        tx_id = f"TX-{str(uuid.uuid4())[:8].upper()}"
+        tx_id = f"TX-{new_id()}"
         self._log.append({
             "tx_id":       tx_id,
             "type":        "DEPOSIT",
@@ -262,6 +315,12 @@ class TransactionMicroservice:
             "balance_after": new_balance,
             "initiated_by": body.get("initiated_by", "api"),
         })
+
+        self._publish(Topics.DEPOSIT_COMPLETED, {
+            "tx_id": tx_id, "account_id": account_id,
+            "amount": amount, "balance_after": new_balance,
+        })
+        self._publish_balance(account_id, new_balance)
 
         return ServiceResponse(200, {
             "tx_id":        tx_id,
@@ -282,30 +341,14 @@ class TransactionMicroservice:
             amount = float(amount)
         except (ValueError, TypeError):
             return ServiceResponse(422, {"error": "Invalid amount.", "code": "VALIDATION_ERROR"})
-        if amount <= 0:
+        if not is_positive_amount(amount):
             return ServiceResponse(422, {"error": "Amount must be positive.", "code": "VALIDATION_ERROR"})
 
-        resp = self._accounts.get(f"/accounts/{account_id}")
-        if not resp.ok:
-            return ServiceResponse(resp.status_code, resp.body)
+        new_balance, failure = self._move_one(account_id, -amount, "Withdrawal")
+        if failure:
+            return failure
 
-        current_balance = resp.body.get("balance", 0)
-        min_balance     = resp.body.get("min_possible_balance", 0)
-        new_balance     = current_balance - amount
-
-        if new_balance < min_balance:
-            return ServiceResponse(422, {
-                "error": f"Insufficient funds. Balance: {current_balance:.2f}.",
-                "code":  "INSUFFICIENT_FUNDS",
-            })
-
-        patch = self._accounts.patch(
-            f"/accounts/{account_id}/balance", {"balance": new_balance}
-        )
-        if not patch.ok:
-            return ServiceResponse(patch.status_code, {"error": "Failed to update balance."})
-
-        tx_id = f"TX-{str(uuid.uuid4())[:8].upper()}"
+        tx_id = f"TX-{new_id()}"
         self._log.append({
             "tx_id":        tx_id,
             "type":         "WITHDRAWAL",
@@ -315,12 +358,53 @@ class TransactionMicroservice:
             "initiated_by": body.get("initiated_by", "api"),
         })
 
+        self._publish(Topics.WITHDRAWAL_COMPLETED, {
+            "tx_id": tx_id, "account_id": account_id,
+            "amount": amount, "balance_after": new_balance,
+        })
+        self._publish_balance(account_id, new_balance)
+
         return ServiceResponse(200, {
             "tx_id":        tx_id,
             "success":      True,
             "account_id":   account_id,
             "amount":       amount,
             "balance_after": new_balance,
+        })
+
+    # ------------------------------------------------------------------
+    # News for the other services (Day 18)
+    # ------------------------------------------------------------------
+
+    def _publish(self, topic: str, payload: dict) -> None:
+        if self._bus is not None:
+            self._bus.publish(topic, payload, source=self.SERVICE_NAME)
+
+    def _publish_balance(self, account_id: str, balance: float) -> None:
+        self._publish(Topics.BALANCE_UPDATED, {"account_id": account_id, "balance": balance})
+
+    def _publish_refusal(self, body: dict, response: ServiceResponse) -> None:
+        """A refused transfer is news; an unreadable request is not."""
+        if response.body.get("code") == "VALIDATION_ERROR":
+            return
+        self._publish(Topics.TRANSFER_FAILED, {
+            "from_account_id": body.get("from_account_id"),
+            "to_account_id":   body.get("to_account_id"),
+            "amount":          float(body["amount"]),
+            "reason":          response.body.get("error"),
+        })
+
+    # ------------------------------------------------------------------
+    # Rules stated by AccountService, applied here
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _refuse_if_closed(account: dict) -> Optional[ServiceResponse]:
+        if account.get("status") != "CLOSED":
+            return None
+        return ServiceResponse(422, {
+            "error": f"Account {account.get('account_id')} is closed.",
+            "code":  "ACCOUNT_CLOSED",
         })
 
     def _list_transactions(self, request: ServiceRequest) -> ServiceResponse:

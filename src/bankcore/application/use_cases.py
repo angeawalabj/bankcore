@@ -28,9 +28,9 @@ from bankcore.application.commands import (
     CreateAccountCommand, ApplyInterestCommand,
     UseCaseResult,
 )
-from bankcore.application.ports import AccountRepositoryPort
+from bankcore.application.pending_alerts import PendingAlerts
+from bankcore.application.ports import AccountRepositoryPort, DuplicateAccountError
 from bankcore.application.unit_of_work import UnitOfWork
-from bankcore.infrastructure.monitoring.metrics import MetricsRegistry
 from bankcore.interfaces import InterestBearing
 
 if TYPE_CHECKING:
@@ -48,9 +48,17 @@ class AccountRegistry(AccountRepositoryPort):
 
     def __init__(self) -> None:
         self._accounts: dict = {}   # account_id → Account
+        self._operations: dict = {}   # operation_id → operation
 
     def save(self, account) -> None:
         self._accounts[account.account_id] = account
+
+    def find_operation(self, operation_id: str):
+        return self._operations.get(operation_id)
+
+    def save_with_operation(self, account, operation: dict) -> None:
+        self.save(account)
+        self._operations[operation["operation_id"]] = dict(operation)
 
     def find_by_id(self, account_id: str):
         return self._accounts.get(account_id)
@@ -81,18 +89,25 @@ class TransferUseCase:
     """
 
     def __init__(self, container: "BankContainer", registry: AccountRepositoryPort) -> None:
-        self._pipeline  = container.build_pipeline(
-            validate=True, log=False, rate_limit=False, apply_fees=False
-        )
+        self._container = container
         self._registry  = registry
+        self._metrics   = container.metrics
 
     def execute(self, command: TransferCommand) -> UseCaseResult:
+        try:
+            return self._execute(command)
+        except Exception:
+            # Not a refusal: something broke on our side (Day 20)
+            self._metrics.increment("transfers_failed_total")
+            raise
+
+    def _execute(self, command: TransferCommand) -> UseCaseResult:
         import time
-        metrics = MetricsRegistry.get_instance()
+        metrics = self._metrics
         started = time.perf_counter()
 
         def _fail(reason: str, code: str) -> UseCaseResult:
-            metrics.counter("transfers_failed_total").inc()
+            metrics.increment("transfers_refused_total")
             return UseCaseResult.fail(reason, code=code)
 
         # Step 1: load domain objects
@@ -105,7 +120,13 @@ class TransferUseCase:
             return _fail(f"Account {command.to_account_id} not found.", "ACCOUNT_NOT_FOUND")
 
         # Step 2: execute via pipeline (Decorator stack from Day 05)
-        result = self._pipeline.transfer(from_account, to_account, command.amount)
+        # Its announcements wait until both accounts are saved
+        pending  = PendingAlerts(self._container.alert_system, actor=command.initiated_by)
+        pipeline = self._container.build_pipeline(
+            validate=True, log=False, rate_limit=False, apply_fees=False,
+            alert_system=pending,
+        )
+        result = pipeline.transfer(from_account, to_account, command.amount)
 
         if not result["success"]:
             return _fail(result.get("reason", "Transfer failed."), "TRANSFER_REJECTED")
@@ -117,12 +138,13 @@ class TransferUseCase:
         uow.register_dirty(from_account)
         uow.register_dirty(to_account)
         uow.commit()
+        pending.release()
 
         # Step 4: observability (Day 20) — only successful transfers count
-        # towards latency/amount distributions; failures already counted above.
-        metrics.counter("transfers_total").inc()
-        metrics.histogram("transfer_latency_ms").observe((time.perf_counter() - started) * 1000)
-        metrics.histogram("transfer_amount_eur").observe(command.amount)
+        # towards latency/amount distributions; refusals already counted above.
+        metrics.increment("transfers_total")
+        metrics.observe("transfer_latency_ms", (time.perf_counter() - started) * 1000)
+        metrics.observe("transfer_amount_eur", command.amount)
 
         return UseCaseResult.ok(
             from_account_id=command.from_account_id,
@@ -138,8 +160,9 @@ class DepositUseCase:
     """Credit an account with a given amount."""
 
     def __init__(self, container: "BankContainer", registry: AccountRepositoryPort) -> None:
-        self._service  = container.transaction_service
+        self._container = container
         self._registry = registry
+        self._metrics  = container.metrics
 
     def execute(self, command: DepositCommand) -> UseCaseResult:
         account = self._registry.find_by_id(command.account_id)
@@ -149,7 +172,9 @@ class DepositUseCase:
                 code="ACCOUNT_NOT_FOUND",
             )
 
-        result = self._service.deposit(account, command.amount)
+        pending = PendingAlerts(self._container.alert_system, actor=command.initiated_by)
+        service = self._container.build_transaction_service(alert_system=pending)
+        result  = service.deposit(account, command.amount)
 
         if not result["success"]:
             return UseCaseResult.fail(
@@ -158,7 +183,8 @@ class DepositUseCase:
             )
 
         self._registry.save(account)
-        MetricsRegistry.get_instance().counter("deposits_total").inc()
+        pending.release()   # save first, announce second
+        self._metrics.increment("deposits_total")
         return UseCaseResult.ok(
             account_id=command.account_id,
             amount=command.amount,
@@ -171,8 +197,9 @@ class WithdrawUseCase:
     """Debit an account."""
 
     def __init__(self, container: "BankContainer", registry: AccountRepositoryPort) -> None:
-        self._service  = container.transaction_service
+        self._container = container
         self._registry = registry
+        self._metrics  = container.metrics
 
     def execute(self, command: WithdrawCommand) -> UseCaseResult:
         account = self._registry.find_by_id(command.account_id)
@@ -182,7 +209,9 @@ class WithdrawUseCase:
                 code="ACCOUNT_NOT_FOUND",
             )
 
-        result = self._service.withdraw(account, command.amount)
+        pending = PendingAlerts(self._container.alert_system, actor=command.initiated_by)
+        service = self._container.build_transaction_service(alert_system=pending)
+        result  = service.withdraw(account, command.amount)
 
         if not result["success"]:
             return UseCaseResult.fail(
@@ -191,7 +220,8 @@ class WithdrawUseCase:
             )
 
         self._registry.save(account)
-        MetricsRegistry.get_instance().counter("withdrawals_total").inc()
+        pending.release()   # save first, announce second
+        self._metrics.increment("withdrawals_total")
         return UseCaseResult.ok(
             account_id=command.account_id,
             amount=command.amount,
@@ -219,23 +249,46 @@ class CreateAccountUseCase:
                 code="INVALID_ACCOUNT_TYPE",
             )
 
+        if command.owner_id is not None:
+            known = self._registry.find_by_owner_id(command.owner_id)
+            if not known:
+                return UseCaseResult.fail(
+                    f"Customer {command.owner_id} not found.", code="OWNER_NOT_FOUND")
+            if known[0].owner_name != command.owner_name:
+                return UseCaseResult.fail(
+                    f"Customer {command.owner_id} has another name.", code="OWNER_MISMATCH")
+
         account = AccountFactory.create(
             command.account_type,
             command.owner_name,
             command.initial_deposit,
         )
+        if command.owner_id is not None:
+            account.owner_id = command.owner_id
 
-        self._registry.save(account)
+        # The account states its own minimum; we only turn it into an answer
+        if account.balance < account.min_possible_balance:
+            return UseCaseResult.fail(
+                f"A {account.account_type} account requires an initial deposit "
+                f"of at least {account.min_possible_balance:.2f} EUR.",
+                code="INITIAL_DEPOSIT_TOO_LOW",
+            )
+
+        try:
+            self._registry.add(account)
+        except DuplicateAccountError as error:
+            return UseCaseResult.fail(str(error), code="DUPLICATE_ACCOUNT")
 
         # Publish account created event via alert system
         from bankcore.event_builder import EventBuilder
-        self._container.alert_system.publish(
-            EventBuilder.account_created_event(account)
-        )
+        pending = PendingAlerts(self._container.alert_system, actor=command.initiated_by)
+        pending.publish(EventBuilder.account_created_event(account))
+        pending.release()
 
         return UseCaseResult.ok(
             account_id=account.account_id,
             owner_name=account.owner_name,
+            owner_id=account.owner_id,
             account_type=account.account_type,
             initial_balance=account.balance,
             initiated_by=command.initiated_by,
@@ -271,8 +324,20 @@ class ApplyInterestUseCase:
                 code="NOT_INTEREST_BEARING",
             )
 
+        if self._registry.find_operation(command.operation_id):
+            return UseCaseResult.fail(
+                f"Interest for {command.timestamp.year} was already paid "
+                f"to account {command.account_id}.",
+                code="INTEREST_ALREADY_PAID",
+            )
+
         credited = account.apply_interest()
-        self._registry.save(account)
+        self._registry.save_with_operation(account, {
+            "operation_id": command.operation_id,
+            "account_id":   command.account_id,
+            "amount":       credited,
+            "status":       "APPLIED",
+        })
 
         return UseCaseResult.ok(
             account_id=command.account_id,

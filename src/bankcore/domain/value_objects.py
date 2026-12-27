@@ -18,6 +18,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Optional
 
+from bankcore.domain.amounts import is_valid_balance
+
 
 @dataclass(frozen=True)
 class Money:
@@ -36,6 +38,8 @@ class Money:
     currency: str
 
     def __post_init__(self):
+        if not is_valid_balance(self.amount):
+            raise ValueError(f"Money amount must be a finite number: {self.amount}")
         if self.amount < 0:
             raise ValueError(
                 f"Money amount cannot be negative: {self.amount}. "
@@ -154,5 +158,5 @@ class AccountId:
     @classmethod
     def generate(cls) -> "AccountId":
         """Generate a new unique AccountId."""
-        import uuid
-        return cls(str(uuid.uuid4())[:8].upper())
+        from bankcore.domain.identifiers import new_id
+        return cls(new_id())

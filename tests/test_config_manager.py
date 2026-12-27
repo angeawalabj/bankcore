@@ -162,3 +162,29 @@ class TestThreadSafety:
 
         # All threads must have received the exact same instance
         assert all(i is instances[0] for i in instances)
+
+
+class TestInitializationSafety:
+    """The instance must only become visible once it is fully loaded."""
+
+    def test_invalid_env_value_fails_on_every_call(self, monkeypatch):
+        """A failed load must not leave a half-configured instance behind."""
+        monkeypatch.setenv("BANKCORE_MAX_TRANSFER", "abc")
+
+        for _ in range(2):
+            with pytest.raises(ValueError):
+                ConfigManager.get_instance()
+
+    def test_instance_not_visible_while_loading(self, monkeypatch):
+        """Other threads must never see defaults while env vars are loading."""
+        visible_during_load = []
+        original_load = ConfigManager.load_from_env
+
+        def spy_load(self):
+            visible_during_load.append(ConfigManager._instance)
+            original_load(self)
+
+        monkeypatch.setattr(ConfigManager, "load_from_env", spy_load)
+        ConfigManager.get_instance()
+
+        assert visible_during_load == [None]

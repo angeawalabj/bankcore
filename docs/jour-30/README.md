@@ -1,207 +1,276 @@
-# Jour 30 — Diagramme C4 & Rétrospective Finale
+# Jour 30 — Prendre de la hauteur
+
+*Sujet du jour : dessiner une architecture avec le modèle C4, puis regarder le chemin parcouru.*
+
+## « Vous auriez un plan ? »
+
+Nora a lu les décisions, elle comprend chaque choix. Il lui manque l'ensemble. « Quelque chose qui tienne
+sur une feuille », avait-elle demandé.
+
+Vous prenez un feutre, et vous commencez par ce que vous connaissez le mieux. Une boîte pour `Account`. Une
+pour `FeeCalculator`. Une flèche. Encore une boîte. Au bout d'un quart d'heure, le tableau est plein, et
+Nora a poliment cessé de poser des questions.
+
+Combien de boîtes faudrait-il, au juste ? Comptons les fichiers de BankCore, et les liens entre eux :
+
+```python
+import ast
+from pathlib import Path
+
+racine = Path("src/bankcore")
+
+
+def imports_internes(fichier):
+    for noeud in ast.walk(ast.parse(fichier.read_text())):
+        if isinstance(noeud, ast.ImportFrom) and (noeud.module or "").startswith("bankcore."):
+            yield noeud.module
+
+
+fichiers = [f for f in racine.rglob("*.py") if f.name != "__init__.py"]
+liens = {(f, module) for f in fichiers for module in imports_internes(f)}
+
+print(len(fichiers) > 50, len(liens) > 100)  # True True
+```
+
+Plus de cinquante boîtes, et plus de cent flèches. Ce dessin serait exact. Il serait aussi parfaitement
+inutile, comme une carte aussi grande que le pays.
 
 ---
 
-## Diagramme C4 — Niveau 1 : Contexte Système
+## Une carte pour chaque question
+
+Pour traverser un pays, vous n'emportez pas le plan des égouts. Une carte routière, puis un plan de la
+ville, puis le nom d'une rue. Chacune oublie volontairement presque tout.
+
+Le **modèle C4**, imaginé par Simon Brown, propose quatre échelles :
+
+| Niveau | On y voit | La question | Pour qui ? |
+|---|---|---|---|
+| **1. Contexte** | Le système, et ceux qui l'entourent | À quoi sert-il, et à qui ? | Tout le monde |
+| **2. Conteneurs** | Ce qui s'exécute séparément : services, bases | Qu'est-ce qui tourne, et qui parle à qui ? | Développeurs, exploitants |
+| **3. Composants** | Les grandes parties d'un conteneur | Où vais-je modifier le code ? | Ceux qui y travaillent |
+| **4. Code** | Les classes | Comment est-ce écrit ? | Presque personne : le code le dit déjà |
+
+« Conteneur » est ici plus large que chez Docker. Une base de données en est un, une application mobile
+aussi.
+
+La plupart des projets n'ont besoin que des deux premiers.
+
+---
+
+## BankCore, vu du ciel
+
+### Niveau 1 : le contexte
 
 ```mermaid
-C4Context
-    title BankCore — Contexte Système
-
-    Person(customer, "Client Bancaire", "Consulte ses comptes,\nfait des virements")
-    Person(teller, "Guichetier (Teller)", "Dépose/retire de l'argent\npour les clients")
-    Person(manager, "Manager", "Virements, rapports,\nfermeture de comptes")
-    Person(admin, "Administrateur", "Création de comptes,\ngestion des utilisateurs")
-
-    System(bankcore, "BankCore", "Système bancaire:\ngestion des comptes,\ntransactions, audit")
-
-    System_Ext(fx_service, "FxService", "Taux de change\n(virements internationaux)")
-    System_Ext(notification, "NotificationService", "SMS / Email")
-    System_Ext(compliance, "Compliance Archive", "Archivage légal\naudit log externe")
-
-    Rel(customer, bankcore, "Consulte balance,\nhistorique")
-    Rel(teller, bankcore, "Dépôt / retrait")
-    Rel(manager, bankcore, "Virement, rapport")
-    Rel(admin, bankcore, "Gestion comptes")
-    Rel(bankcore, fx_service, "Conversion devise")
-    Rel(bankcore, notification, "Alertes SMS/email")
-    Rel(bankcore, compliance, "Export audit log")
+flowchart LR
+    P(["Une personne qui essaie BankCore"]) -->|ouvre des comptes, vire de l'argent| B["<b>BankCore</b><br/>cœur bancaire pédagogique"]
 ```
 
----
+C'est tout ? Oui. Pas d'autre banque, pas d'envoi de SMS, pas de service de change. BankCore en parle,
+il ne s'y connecte pas. Il est tentant d'ajouter ces boîtes, car elles font sérieux. Mais un plan qui montre
+un pont inexistant est plus dangereux que pas de plan du tout.
 
-## Diagramme C4 — Niveau 2 : Conteneurs
+### Niveau 2 : les conteneurs
+
+Voici ce que lance vraiment la commande Docker du README :
 
 ```mermaid
-C4Container
-    title BankCore — Conteneurs
-
-    Person(user, "Utilisateur", "Teller / Manager / Admin")
-
-    Container(account_svc, "AccountService", "Python 3.12\nDocker :8001", "Gestion des comptes:\ncréation, solde, profil")
-    Container(tx_svc, "TransactionService", "Python 3.12\nDocker :8002", "Traitement des transactions:\ndépôt, retrait, virement")
-    Container(redis, "Cache (Redis)", "Redis 7\nDocker :6379", "Référence uniquement (ADR-001)\nnon connecté — InMemoryCache tient ce rôle")
-    Container(rabbit, "Message Queue (RabbitMQ)", "RabbitMQ 3\nDocker :5672", "Référence uniquement (ADR-001)\nnon connecté — MessageBus tient ce rôle")
-
-    ContainerDb(account_db, "AccountDB", "SQLite", "Comptes, propriétaires,\nhistorique transactions")
-    ContainerDb(tx_log, "TransactionLog", "In-Memory\n(SQLite en prod)", "Journal des transactions\npar service")
-    ContainerDb(audit_db, "AuditLog", "Append-only\nHMAC-SHA256", "Audit trail immuable\nchaîné cryptographiquement")
-
-    Rel(user, account_svc, "HTTP REST :8001")
-    Rel(user, tx_svc, "HTTP REST :8002")
-    Rel(tx_svc, account_svc, "HTTP GET/PATCH\n(ServiceClient + CircuitBreaker, auto-tracé)")
-    Rel(account_svc, account_db, "SQLite")
-    Rel(tx_svc, tx_log, "Append-only")
+flowchart LR
+    P(["Une personne"]) -->|HTTP 8002| V["<b>Service des virements</b><br/>Python"]
+    P -->|HTTP 8001| C["<b>Service des comptes</b><br/>Python"]
+    V -->|"HTTP, mouvements numérotés,<br/>derrière un disjoncteur"| C
+    C --> D[("Comptes<br/>SQLite")]
+    V -.-> H["Historique des virements<br/>en mémoire, perdu à l'arrêt"]
 ```
 
----
+Une flèche porte un **verbe**, ou au moins un moyen. « HTTP, mouvements numérotés » vous apprend quelque
+chose. Une flèche nue vous dit seulement que deux boîtes se connaissent.
 
-## Diagramme C4 — Niveau 3 : Composants (AccountService)
+Redis et RabbitMQ figurent dans le fichier Compose, mais pas ici : personne ne leur parle.
+
+### Niveau 3 : à l'intérieur du service des comptes
 
 ```mermaid
-C4Component
-    title AccountService — Composants internes
-
-    Component(api_handler, "BankAPIHandler", "Presentation Layer\n(J15 Hexagonal)", "Adapte HTTP → Commands\nPrimary Adapter")
-    Component(app_svc, "BankApplicationService", "Application Layer\n(J11 Layered)", "Facade sur les Use Cases")
-    Component(use_cases, "Use Cases", "Application Layer\n(J11)", "CreateAccount\nDeposit, Withdraw\nApplyInterest")
-    Component(rbac, "SecuredBankAppService", "Application Layer\n(J27 RBAC)", "Vérifie permissions\navant chaque opération")
-    Component(domain, "Account Aggregate", "Domain Layer\n(J21 Event Sourcing)", "Règles métier pures\nÉtat = projection d'events")
-    Component(repo, "SQLiteAccountRepository", "Infrastructure\n(J13 + J14)", "Implémente AccountRepositoryPort\nSchéma 5 tables, 6 index")
-    Component(audit, "ImmutableAuditLog", "Infrastructure\n(J26)", "HMAC-SHA256\nChaîné, append-only")
-    Component(secrets, "SecretsProvider", "Infrastructure\n(J28)", "Clé HMAC hors du code\nEnvVar / Rotating")
-
-    Rel(api_handler, rbac, "Command + Principal")
-    Rel(rbac, app_svc, "Autorisé → délègue")
-    Rel(app_svc, use_cases, "Orchestre")
-    Rel(use_cases, domain, "Commands → Events")
-    Rel(use_cases, repo, "AccountRepositoryPort")
-    Rel(use_cases, audit, "Log chaque opération")
-    Rel(audit, secrets, "Clé HMAC")
+flowchart TB
+    S["<b>server.py</b><br/>comprend HTTP"] --> A["<b>AccountService</b><br/>les routes, les mouvements"]
+    A --> B["<b>BankApplicationService</b><br/>les cas d'usage (jour 11)"]
+    A --> R
+    B --> M["<b>Account</b><br/>les règles de la banque"]
+    B --> R["<b>AccountRepositoryPort</b><br/>ce dont on a besoin (jour 12)"]
+    Q["<b>SQLiteAccountRepository</b><br/>comment on le fait (jour 14)"] -.->|réalise| R
 ```
+
+Le jour où une règle change, vous allez vers `Account`. Le jour où l'on change de base, vers la boîte du
+bas. C'est la question à laquelle ce niveau doit répondre.
 
 ---
 
-## Rétrospective Finale
+## Un dessin qui ne ment pas
 
-### Ce que BankCore a construit
+Un dessin vieillit dès qu'on range le feutre. La version précédente de cette page montrait le contrôle
+d'accès et le journal d'audit à l'intérieur du service des comptes. Ils existent bien, ils sont testés, et
+ils n'y ont jamais été branchés. Le dessin montrait la banque que nous aurions aimé avoir.
 
+Deux habitudes aident à rester honnête :
+
+- **Pointer du doigt.** Pour chaque boîte, quel est le fichier ? Pour chaque flèche, quelle est la ligne ?
+  Si vous cherchez longtemps, effacez.
+- **Vérifier ce qui peut l'être.** La règle la plus importante de nos dessins, celle de la
+  [Clean Architecture](../jour-12/README.md), dit que le domaine ne dépend de personne :
+
+```python
+def couches_connues_de(couche):
+    noms = {"domain", "application", "infrastructure", "presentation", "services"}
+    connues = {
+        module.split(".")[1]
+        for fichier in (racine / couche).rglob("*.py")
+        for module in imports_internes(fichier)
+    }
+    return sorted((connues & noms) - {couche})
+
+
+print(couches_connues_de("domain"))                             # []
+print("infrastructure" in couches_connues_de("application"))    # False
 ```
-Semaine 1  J01-J05   Design Patterns GoF         155 tests
-Semaine 2  J06-J10   Principes SOLID              183 tests
-Semaine 3  J11-J15   Architectures                190 tests
-Semaine 4  J16-J20   Scalabilité & Production     254 tests
-Semaine 5  J21-J28   Patterns Avancés             268 tests
-J29-J30    ADR + C4  Documentation d'architecte   —
-──────────────────────────────────────────────────────────
-Total                                             1050+ tests
-```
+
+Le domaine ne connaît personne, et l'application ignore l'infrastructure. Un
+[test](../../tests/test_decisions.py) le vérifie désormais à chaque fois.
 
 ---
 
-### Ce qui ne passerait PAS en production tel quel
+## Le chemin parcouru
 
-**1. SQLite → PostgreSQL obligatoire**
-SQLite est mono-thread en écriture. Sous charge concurrente,
-les virements se bloqueraient mutuellement. Le schéma (J13) est conçu
-pour PostgreSQL — la migration est une ligne dans le Container.
+Au jour 1, BankCore était une idée, et vous écriviez une configuration partagée. Trente jours plus tard, la
+banque sait virer de l'argent entre deux machines, renoncer, insister, se souvenir et se justifier.
 
-**2. InMemoryCache → Redis réel**
-`InMemoryCache` ne survit pas aux redémarrages et n'est pas partagé
-entre plusieurs instances. L'interface `CachingServiceClient` est
-identique avec un `RedisCache` — c'est le point.
+Vous avez rencontré beaucoup de noms. Si vous deviez les oublier, gardez au moins ceci.
 
-**3. InProcessMessageBus → RabbitMQ réel**
-Le `MessageBus` J18 est synchrone et in-process. En production :
-`TransactionService` publie sur RabbitMQ, `FraudDetector` consomme
-dans un process séparé. L'interface `Consumer` est identique.
+### Les noms viennent en dernier
 
-**4. SecretProvider → HashiCorp Vault ou AWS Secrets Manager**
-`EnvSecretsProvider` est production-safe pour un démarrage simple,
-mais une rotation de clé HMAC en production nécessite Vault ou équivalent.
+Chaque jour a commencé de la même façon : une solution simple, puis quelque chose qui casse. Le pattern
+n'arrivait qu'après. Dans votre travail, tenez-vous à cet ordre. Une solution dont vous ne savez pas
+nommer le problème n'est pas une architecture, c'est une décoration.
 
-**5. Observabilité : pas de scraping, pas de propagation inter-process**
-`MetricsRegistry`/`Tracer`/`HealthChecker` (J20) sont réels mais internes
-à chaque process : rien n'expose `/metrics` en HTTP (pas de scraping
-Prometheus possible tel quel), et un `Trace` ne franchit pas la frontière
-réseau entre `account-service` et `transaction-service` — chaque
-`ServiceClient` ne voit que ses propres appels, pas l'arbre complet
-d'une requête. Voir docs/jour-20 pour le détail de ce qui est câblé et
-de ce qui ne l'est pas.
+### « Pas de réponse » ne veut pas dire « non »
 
----
+C'est la phrase qui aura causé le plus de dégâts. Elle a failli faire payer Alice deux fois
+([jour 23](../jour-23/README.md)), puis lui ouvrir deux comptes ([jour 25](../jour-25/README.md)). Dès que
+deux machines se parlent, trois réponses sont possibles : oui, non, et le silence.
 
-### Ce qui EST production-ready
+### Un test vert répond à la question qu'on lui a posée
 
-**Architecture :** Clean Architecture + Hexagonale + CQRS + Event Sourcing.
-Ces patterns sont indépendants de l'implémentation. Changer SQLite pour
-PostgreSQL ne touche pas un seul Use Case.
+Le disjoncteur avait une trentaine de tests, et ne sautait jamais ([jour 24](../jour-24/README.md)). Le
+journal d'audit en avait autant, et ne remarquait pas une falsification ([jour 26](../jour-26/README.md)).
+Personne n'avait posé la bonne question. Avant d'écrire un test, demandez-vous ce que ferait quelqu'un de
+pressé, de malchanceux, ou de malhonnête.
 
-**Tests :** 1050+ tests, 0 test fragile, 0 mock global, 0 patching de Singleton.
-Chaque test est isolé par injection de dépendances (J10 DIP).
+### Mieux vaut s'arrêter que faire semblant
 
-**Résilience :** Circuit Breaker + Bulkhead + Retry.
-Un service lent ne bloque pas les autres. Les pannes transitoires
-se récupèrent automatiquement.
-
-**Sécurité :** RBAC + Audit Log immuable + Secrets séparés.
-Chaque opération est autorisée, tracée, et non-répudiable.
-
-**Observabilité :** `MetricsRegistry` compte réellement chaque virement/
-dépôt/retrait (branché dans les Use Cases), `ServiceClient` trace
-réellement chaque appel inter-service, `HealthChecker` vérifie réellement
-la base d'AccountService sur `/ready`. Ce qui manque pour une vraie prod :
-le point 5 ci-dessous.
-
-**Event Sourcing (ADR-009) :** un taux d'intérêt personnalisé (différent
-du défaut du type de compte) survit maintenant à `from_events()` —
-`InterestRateSet` le persiste comme événement de domaine au lieu d'être
-une mutation en mémoire perdue au premier rechargement. Résolu, pas
-seulement documenté comme dette.
+Une clé absente remplacée par une clé publique, un montant introuvable considéré comme permis. Les défauts
+les plus graves de ce projet n'affichaient aucune erreur. Un programme qui refuse de démarrer vous gâche la
+matinée. Un programme qui se tait peut vous coûter la banque.
 
 ---
 
-### La vraie leçon architecturale
+## Et chez vous, par quoi commencer ?
 
+Certainement pas par le jour 1, puis le jour 2, jusqu'au jour 30. Partez de ce qui vous gêne :
+
+| Ce qui vous arrive | Regardez | En attendant, ceci suffit souvent |
+|---|---|---|
+| Une classe fait tout, personne n'ose y toucher | [Jour 6](../jour-06/README.md) | En sortir une seule responsabilité |
+| Chaque nouveau cas ajoute un `elif` | [Jour 4](../jour-04/README.md), [jour 7](../jour-07/README.md) | Un dictionnaire |
+| Les tests exigent une vraie base | [Jour 10](../jour-10/README.md), [jour 14](../jour-14/README.md) | Passer la dépendance en argument |
+| C'est lent | [Jour 20](../jour-20/README.md), puis [jour 17](../jour-17/README.md) | Mesurer, puis ajouter un index |
+| « Comment en est-on arrivé là ? » | [Jour 21](../jour-21/README.md) | Une table d'historique |
+| Une panne en entraîne une autre | [Jour 24](../jour-24/README.md), [jour 25](../jour-25/README.md) | Un délai maximum |
+| Plusieurs équipes se gênent | [Jour 16](../jour-16/README.md) | Des modules bien séparés, dans un seul programme |
+
+La colonne de droite est la plus importante. Une petite application avec une base de données, des
+fonctions claires et des tests n'est pas une architecture au rabais. C'est souvent la bonne.
+
+---
+
+## Ce qui manque à BankCore
+
+BankCore est là pour apprendre. Ne lui confiez pas un vrai centime. Pour ouvrir demain, il faudrait au
+moins :
+
+- **Une porte d'entrée.** Personne n'est identifié. Le contrôle d'accès et l'audit existent, mais les
+  services Docker ne les utilisent pas.
+- **Une mémoire complète.** L'historique des virements disparaît à chaque arrêt.
+- **Plusieurs guichets.** Chaque serveur traite un seul client à la fois.
+- **Des centimes exacts.** Les montants sont des nombres à virgule flottante. Une vraie banque compte en
+  centimes entiers, ou avec `Decimal`.
+- **De vraies personnes.** Un client a un numéro, mais ni adresse, ni pièce d'identité, ni moyen de
+  prouver qu'il est bien lui.
+
+Aucun de ces points n'est un secret, et chacun est un excellent exercice. Si l'un d'eux vous tente, le
+dépôt est ouvert.
+
+---
+
+## Le dernier exercice
+
+Il est plus difficile que les autres, car il n'y a rien à ajouter.
+
+Une association vous demande un outil pour gérer les cotisations de ses **deux cents** membres. Une
+trésorière, un ordinateur, une vingtaine d'opérations par mois. Vous connaissez maintenant trente
+techniques. Lesquelles gardez-vous ? Dessinez les niveaux 1 et 2, puis écrivez l'ADR de ce que vous avez
+**refusé**.
+
+<details>
+<summary>Voir une proposition</summary>
+
+```mermaid
+flowchart LR
+    T(["La trésorière"]) -->|note une cotisation| A["<b>Une application Python</b>"]
+    A --> D[("SQLite,<br/>un fichier copié chaque soir")]
 ```
-J01 : ConfigManager — 80 lignes, simple, suffisant
-J30 : 55+ fichiers, 1050+ tests, patterns de niveau enterprise
 
-La différence n'est pas la complexité initiale.
-C'est la présence de règles dès le début.
+**On garde :**
+
+- un seul programme, avec les règles séparées de l'affichage ([jour 11](../jour-11/README.md)) ;
+- un accès aux données rangé à un seul endroit ([jour 14](../jour-14/README.md)) ;
+- une table des opérations où l'on ajoute sans jamais effacer, l'idée du
+  [jour 21](../jour-21/README.md), sans son mécanisme ;
+- des tests sur les calculs d'argent.
+
+**On refuse**, et on l'écrit :
+
+```text
+# ADR-001 — Un seul programme, un seul fichier
+
+## Contexte
+Deux cents membres, une utilisatrice, vingt opérations par mois.
+
+## Décision
+Ni microservices, ni file de messages, ni cache, ni CQRS.
+
+## Conséquences
++ Un bénévole peut comprendre l'ensemble en une soirée.
+- Deux personnes ne peuvent pas saisir en même temps depuis deux endroits.
+
+## À revoir si
+Une deuxième trésorière arrive, ou si les membres veulent payer en ligne.
 ```
 
-**SRP J06** : sans cette règle, `Account` aurait absorbé
-`TransactionHistory`, `FeeCalculator`, `EventBuilder`...
-et `transfer()` ferait 200 lignes.
+Vous avez peut-être gardé autre chose. La seule mauvaise réponse serait d'avoir gardé trente techniques
+parce que vous en connaissez trente.
 
-**DIP J10** : sans cette règle, aucun test ne serait isolable.
-Chaque test aurait besoin de l'AlertSystem réel, du ConfigManager réel,
-de la BDD réelle. Les tests prendraient 10 minutes au lieu de 10 secondes.
-
-**ADR J29** : sans documentation des décisions, le `id(consumer)` du J18
-serait "corrigé" par le prochain développeur en `consumer.name` —
-recréant silencieusement le bug de collision.
+</details>
 
 ---
 
-### À un futur lecteur de ce code
+## Et maintenant ?
 
-Ce projet répond à une question que tout développeur se pose :
+Nora regarde la feuille. Deux boîtes, une base de données, quelques flèches avec des verbes. Elle pose le
+doigt sur l'une d'elles.
 
-> "Pourquoi est-ce qu'on passe autant de temps à l'architecture
-> alors qu'on pourrait juste coder ?"
+— Et là, demande-t-elle, qu'est-ce qui se passe si la réponse n'arrive jamais ?
 
-La réponse est dans la progression J01 → J30.
+Vous souriez. Elle a compris.
 
-Le code du J01 est simple parce que le problème est simple.
-Le code du J30 est structuré parce que le problème a grandi.
-
-La structure n'a pas été imposée dès le J01 — elle a émergé des règles.
-Les règles ont été définies avant d'en avoir besoin — c'est le travail de l'architecte.
-
-**Un architecte n'est pas un développeur qui code plus vite.
-C'est quelqu'un qui crée les conditions pour que le code reste
-maintenable quand la complexité arrive.**
-
-Et la complexité arrive toujours.
+[← Jour 29](../jour-29/README.md) · [Accueil](../../README.md) · [Les décisions](../adr/README.md) ·
+[Le manifeste](../MANIFESTE.md)

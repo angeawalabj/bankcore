@@ -1,158 +1,376 @@
-# Jour 02 — Factory Pattern : AccountFactory
+# Jour 02 — La banque propose plusieurs comptes
 
-## Le problème concret
+*Pattern découvert aujourd'hui : la Factory.*
 
-BankCore doit gérer trois types de comptes bancaires :
+## BankCore, au deuxième jour
 
-- **Compte Courant** : pas de minimum de solde, frais mensuels de 2€, virement plafonné à 10 000€/jour
-- **Compte Épargne** : solde minimum de 50€, taux d'intérêt annuel de 2.5%, pas de virement entrant plafonné
-- **Compte Pro** : frais mensuels de 15€, plafond à 50 000€/jour, découvert autorisé jusqu'à -5 000€
+La banque fonctionne, et ses clients ont maintenant des besoins différents :
 
-Sans architecture, chaque endroit du code qui crée un compte ressemble à ça :
+- Alice veut un compte de tous les jours ;
+- Bob veut mettre de l'argent de côté ;
+- une entreprise veut pouvoir passer un mauvais mois.
+
+La banque crée donc trois comptes, chacun avec sa règle :
+
+| Compte | Règle |
+|---|---|
+| Courant | Le solde ne descend jamais sous 0 € |
+| Épargne | Il doit toujours rester 50 € |
+| Pro | Le découvert est autorisé jusqu'à -5 000 € |
+
+---
+
+## Premier réflexe : tester le type dans chaque fonction
+
+Vous ajoutez un type à chaque compte, puis vous le testez au moment du retrait :
 
 ```python
-# Partout dans le code — couplage fort, duplication, fragile
-if account_type == "savings":
-    account = Account()
-    account.min_balance = 50.0
-    account.interest_rate = 0.025
-    account.monthly_fee = 0.0
-    account.overdraft_limit = 0.0
-elif account_type == "current":
-    account = Account()
-    account.min_balance = 0.0
-    account.monthly_fee = 2.0
-    ...
+def retirer(compte, montant):
+    if compte["type"] == "epargne":
+        minimum = 50
+    elif compte["type"] == "pro":
+        minimum = -5_000
+    else:
+        minimum = 0
+
+    if compte["solde"] - montant < minimum:
+        return "Refusé"
+    compte["solde"] -= montant
+    return "Retrait effectué"
 ```
 
-**Le problème :** ajouter un type "Compte Jeune" nécessite de chercher
-et modifier chaque `if account_type ==` dans tout le codebase.
-Un oubli = un bug silencieux en production.
+L'application doit aussi afficher ce que le client peut dépenser. Vous reprenez
+le même test :
+
+```python
+def solde_disponible(compte):
+    if compte["type"] == "epargne":
+        return compte["solde"] - 50
+    elif compte["type"] == "pro":
+        return compte["solde"] + 5_000
+    else:
+        return compte["solde"]
+```
+
+**Ce réflexe est compréhensible.** Avec trois comptes et une seule fonction, il
+suffirait.
+
+### Puis la banque change
+
+Elle lance un **compte jeune**, où il doit toujours rester 10 €. Vous mettez à
+jour `retirer()` :
+
+```python
+def retirer(compte, montant):
+    if compte["type"] == "epargne":
+        minimum = 50
+    elif compte["type"] == "pro":
+        minimum = -5_000
+    elif compte["type"] == "jeune":  # la nouvelle règle
+        minimum = 10
+    else:
+        minimum = 0
+
+    if compte["solde"] - montant < minimum:
+        return "Refusé"
+    compte["solde"] -= montant
+    return "Retrait effectué"
+```
+
+Mais vous oubliez `solde_disponible()` :
+
+```python
+charlie = {"nom": "Charlie", "type": "jeune", "solde": 100}
+
+print(solde_disponible(charlie))  # 100
+print(retirer(charlie, 100))      # Refusé
+```
+
+L'application annonce 100 € à Charlie, puis lui refuse son retrait de 100 €.
+
+**Le problème : les règles d'un compte sont dispersées dans plusieurs
+fonctions.**
 
 ---
 
-## La décision
+## Deuxième réflexe : une classe par type de compte
 
-**Utiliser le Factory Method Pattern.**
+Vous rangez chaque règle dans le compte qu'elle concerne :
 
-Une seule classe `AccountFactory` centralise toute la logique de création.
-Le reste du code appelle `AccountFactory.create("savings", ...)` et
-ne sait jamais ce qui se passe à l'intérieur.
+```python
+class Compte:
+    minimum = 0
+
+    def __init__(self, nom, solde=0):
+        self.nom = nom
+        self.solde = solde
+
+    def solde_disponible(self):
+        return self.solde - self.minimum
+
+    def retirer(self, montant):
+        if montant > self.solde_disponible():
+            return "Refusé"
+        self.solde -= montant
+        return "Retrait effectué"
+
+
+class CompteCourant(Compte):
+    minimum = 0
+
+
+class CompteEpargne(Compte):
+    minimum = 50
+
+
+class ComptePro(Compte):
+    minimum = -5_000
+
+
+class CompteJeune(Compte):
+    minimum = 10
+```
+
+Les `if` ont disparu, et l'oubli de tout à l'heure n'est plus possible :
+
+```python
+charlie = CompteJeune("Charlie", 100)
+
+print(charlie.solde_disponible())  # 90
+print(charlie.retirer(100))        # Refusé
+```
+
+Si vos comptes sont créés à un seul endroit, **vous pouvez vous arrêter là**.
+
+Mais la banque ouvre des comptes au guichet **et** sur son site. Dans les deux
+cas, le client choisit un type dans une liste, et le programme reçoit un texte.
+Il faut bien traduire ce texte en classe :
+
+```python
+def ouvrir_au_guichet(type_compte, nom):
+    if type_compte == "courant":
+        return CompteCourant(nom)
+    elif type_compte == "epargne":
+        return CompteEpargne(nom)
+    elif type_compte == "pro":
+        return ComptePro(nom)
+    elif type_compte == "jeune":
+        return CompteJeune(nom)
+
+
+def ouvrir_sur_le_site(type_compte, nom):
+    if type_compte == "courant":
+        return CompteCourant(nom)
+    elif type_compte == "epargne":
+        return CompteEpargne(nom)
+    elif type_compte == "pro":
+        return ComptePro(nom)
+
+
+print(ouvrir_au_guichet("jeune", "Charlie") is not None)   # True
+print(ouvrir_sur_le_site("jeune", "Charlie") is not None)  # False  ← oublié !
+```
+
+Les `if` sont revenus. Ils ne servent plus à **appliquer** les règles, mais à
+**choisir** la classe.
+
+**Le problème : chaque règle est à sa place, mais le choix du compte est écrit à
+plusieurs endroits.**
 
 ---
 
-## Diagramme
+## Troisième réflexe : un seul service qui ouvre les comptes
+
+Dans une vraie banque, le guichet et le site ne fabriquent pas les comptes. Ils
+transmettent la demande à **un service unique**, qui sait quel compte ouvrir.
+
+Dans le code, ce service tient une liste des comptes proposés :
+
+```python
+COMPTES_PROPOSES = {
+    "courant": CompteCourant,
+    "epargne": CompteEpargne,
+    "pro": ComptePro,
+}
+
+
+def ouvrir_compte(type_compte, nom, solde=0):
+    if type_compte not in COMPTES_PROPOSES:
+        raise ValueError(f"Type de compte inconnu : {type_compte}")
+    classe = COMPTES_PROPOSES[type_compte]
+    return classe(nom, solde)
+```
+
+Le guichet et le site lui font confiance :
+
+```python
+def ouvrir_au_guichet(type_compte, nom):
+    return ouvrir_compte(type_compte, nom)
+
+
+def ouvrir_sur_le_site(type_compte, nom):
+    return ouvrir_compte(type_compte, nom)
+```
+
+Refaisons la même expérience. Pour lancer le compte jeune, une ligne suffit :
+
+```python
+COMPTES_PROPOSES["jeune"] = CompteJeune
+
+print(ouvrir_au_guichet("jeune", "Charlie") is not None)   # True
+print(ouvrir_sur_le_site("jeune", "Charlie") is not None)  # True
+```
+
+### Ce qui a changé d'une version à l'autre
+
+| Réflexe | Où sont les règles | Où est choisi le compte | Pour ajouter un compte |
+|---|---|---|---|
+| 1. Des `if` partout | Dans chaque fonction | Nulle part : c'est un simple texte | Modifier toutes les fonctions |
+| 2. Une classe par compte | **Dans le compte** | À chaque endroit qui en ouvre un | Écrire une classe, puis modifier tous ces endroits |
+| 3. Un service unique | **Dans le compte** | **À un seul endroit** | Écrire une classe et l'ajouter à la liste |
 
 ```mermaid
-classDiagram
-    class Account {
-        <<abstract>>
-        +account_id: str
-        +owner_name: str
-        +balance: float
-        +account_type: str
-        +deposit(amount) bool
-        +withdraw(amount) bool
-        +get_info() dict
-    }
-
-    class CurrentAccount {
-        +monthly_fee: float
-        +daily_transfer_limit: float
-        +withdraw(amount) bool
-    }
-
-    class SavingsAccount {
-        +interest_rate: float
-        +min_balance: float
-        +apply_interest() float
-        +withdraw(amount) bool
-    }
-
-    class ProAccount {
-        +monthly_fee: float
-        +overdraft_limit: float
-        +daily_transfer_limit: float
-        +withdraw(amount) bool
-    }
-
-    class AccountFactory {
-        +create(account_type, owner_name, initial_deposit) Account
-        +register(account_type, creator_fn)
-        -_creators: dict
-    }
-
-    class ConfigManager {
-        +get_instance() ConfigManager
-        +get(key) Any
-    }
-
-    Account <|-- CurrentAccount
-    Account <|-- SavingsAccount
-    Account <|-- ProAccount
-    AccountFactory ..> Account : creates
-    AccountFactory ..> ConfigManager : reads limits & fees
-```
-
-**Flux de création :**
-```
-Code client
-    │
-    ▼
-AccountFactory.create("savings", "Alice", 500.0)
-    │
-    ├── Lit les limites depuis ConfigManager (Jour 01)
-    ├── Instancie SavingsAccount
-    ├── Applique les règles métier
-    └── Retourne Account (type abstrait)
-        │
-        ▼
-    Le client ne sait pas que c'est un SavingsAccount
+flowchart LR
+    G[Guichet] -->|"jeune"| O[ouvrir_compte]
+    S[Site web] -->|"jeune"| O
+    O --> C[CompteCourant]
+    O --> E[CompteEpargne]
+    O --> P[ComptePro]
+    O --> J[CompteJeune]
 ```
 
 ---
 
-## Pourquoi ce pattern, et pas un autre ?
+## Ce que vous venez d'écrire, c'est une **Factory**
 
-| Alternative | Problème |
-|------------|----------|
-| `if/elif` partout | Duplication, fragile, viole Open/Closed |
-| Constructeur avec paramètres | 10 paramètres optionnels, illisible |
-| Héritage direct par le client | Couplage fort aux classes concrètes |
-| **Factory** | ✅ Un seul point de création, extensible, lisible |
+Un endroit unique qui reçoit une demande et fabrique le bon objet, rien de plus.
 
-**Compromis accepté :** la Factory doit être mise à jour quand on ajoute
-un nouveau type de compte. On atténue ça avec un registre dynamique
-(`register()`) — Jour 07 (OCP) explorera comment aller encore plus loin.
+Dans BankCore, elle s'appelle `AccountFactory` :
 
----
+```python
+from bankcore.account_factory import AccountFactory
 
-## Lien avec le Jour 01
+compte = AccountFactory.create("savings", "Bob", 200.0)
 
-`AccountFactory` lit la configuration depuis `ConfigManager` (Jour 01) :
-- Les frais mensuels (`fees.monthly_account`)
-- Le plafond de virement (`limits.max_transfer_amount`)
-- Le seuil d'alerte de solde bas (`alerts.low_balance_threshold`)
+print(compte.account_type)     # savings
+print(compte.withdraw(180.0))  # False : il doit rester 50 €
+```
 
-Si ces valeurs changent en production via variable d'environnement,
-tous les comptes créés après ce changement respectent automatiquement
-les nouvelles règles — sans modifier le code.
+Les classes de comptes sont dans [account.py](../../src/bankcore/account.py), et
+la fabrique dans [account_factory.py](../../src/bankcore/account_factory.py). Le
+projet a grandi depuis : la liste des comptes proposés se trouve maintenant dans
+un fichier à part,
+[account_type_registry.py](../../src/bankcore/account_type_registry.py).
 
----
-
-## Ce que ce jour pose pour la suite
-
-- **Jour 03** : `AlertSystem` sera notifié à chaque création de compte (Observer)
-- **Jour 04** : `FeeCalculator` utilisera la Strategy pour varier les frais par type
-- **Jour 08** : on vérifiera que `SavingsAccount` et `CurrentAccount` sont
-  substituables partout où `Account` est attendu (LSP)
-- **Jour 14** : `AccountRepository` stockera ces objets sans connaître leur type concret
+> **Une question de vocabulaire.** Cette forme est souvent appelée *Simple
+> Factory*. Le livre de référence sur les design patterns décrit deux variantes
+> plus élaborées, *Factory Method* et *Abstract Factory*. L'intention est la
+> même : séparer la création d'un objet de son utilisation.
 
 ---
 
-## Complexité aujourd'hui
+## Le prix à payer
 
-- 2 fichiers source : `account.py`, `account_factory.py`
-- 1 fichier de test : `test_account_factory.py`
-- 0 nouvelle dépendance externe
-- Lignes de code : ~140
+- **Une faute de frappe n'est visible qu'à l'exécution.** Votre éditeur signale
+  `CompteEpagne`, mais pas `ouvrir_compte("epagne", "Bob")`.
+- **Tous les comptes se créent de la même façon.** Si le compte pro exige un
+  numéro d'entreprise, il entre mal dans `ouvrir_compte(type_compte, nom, solde)`.
+- **Il y a un détour de plus** entre celui qui demande un compte et la classe qui
+  le décrit.
+
+---
+
+## La Factory : quand l'utiliser, quand l'éviter
+
+> **Le type exact est-il connu seulement pendant l'exécution, et choisi à
+> plusieurs endroits ?**
+>
+> Si oui, la Factory est utile. Si non, appelez directement la classe.
+
+### Là où elle convient
+
+| Situation | Ce qui décide du type |
+|---|---|
+| Ouvrir un compte | Le choix du client |
+| Prévenir un client | Sa préférence : SMS ou e-mail |
+| Exporter un relevé | Le format demandé : PDF ou CSV |
+
+```python
+class Sms:
+    def envoyer(self, texte):
+        return f"SMS : {texte}"
+
+
+class Email:
+    def envoyer(self, texte):
+        return f"E-mail : {texte}"
+
+
+MOYENS = {"sms": Sms, "email": Email}
+
+
+def creer_moyen(preference):
+    return MOYENS[preference]()
+
+
+print(creer_moyen("sms").envoyer("Solde bas"))  # SMS : Solde bas
+```
+
+### Là où il faut l'éviter
+
+**1. Quand vous connaissez déjà la classe.** Le détour n'apporte rien :
+
+```python
+compte = ouvrir_compte("epargne", "Bob")  # inutile si c'est toujours une épargne
+compte = CompteEpargne("Bob")             # plus clair
+```
+
+**2. Quand il n'existe qu'un seul type.** Une fabrique qui ne fabrique qu'une
+chose prépare un futur qui n'arrivera peut-être jamais. Attendez le deuxième
+type.
+
+**3. Pour y ranger tout le reste.** Une fabrique crée des objets. Si elle envoie
+aussi un e-mail de bienvenue et calcule des frais, elle devient l'endroit que
+tout le monde doit modifier, ce que l'on voulait justement éviter.
+
+---
+
+## À vous de jouer
+
+Depuis la racine du projet, lancez la démonstration, puis les tests du jour :
+
+```bash
+PYTHONPATH=src python -m bankcore.account_factory
+PYTHONPATH=src python -m pytest tests/test_account_factory.py
+```
+
+**Exercice.** La banque propose un compte pour les associations, où il doit
+toujours rester 100 €. Ajoutez-le **sans modifier aucune fonction existante**,
+puis vérifiez que le guichet et le site peuvent tous les deux l'ouvrir.
+
+<details>
+<summary>Voir une solution</summary>
+
+```python
+class CompteAssociation(Compte):
+    minimum = 100
+
+
+COMPTES_PROPOSES["association"] = CompteAssociation
+
+print(ouvrir_au_guichet("association", "Club de lecture").minimum)   # 100
+print(ouvrir_sur_le_site("association", "Club de lecture").minimum)  # 100
+```
+
+</details>
+
+---
+
+## La suite
+
+- **Demain :** la banque veut prévenir ses clients quand il se passe quelque
+  chose sur leur compte. C'est le sujet du [jour 3](../jour-03/README.md).
+- **Plus tard :** ajouter un compte sans toucher au code existant est un principe
+  à part entière. Nous l'étudierons au [jour 7](../jour-07/README.md).
+
+[← Jour 1](../jour-01/README.md) · [Accueil](../../README.md)

@@ -1,33 +1,20 @@
 # AccountService — Dockerfile
-# Multi-stage build: builder installs deps, runtime is minimal
 #
-# Stage 1: builder — installs Python dependencies
-# Stage 2: runtime — copies only what's needed, runs as non-root
+# The application only uses the standard library (ADR-001): there is nothing
+# to install, so there is no build stage, no compiler and no pip.
 #
-# Build: docker build -t bankcore/account-service:latest .
-# Run:   docker run -p 8001:8001 bankcore/account-service:latest
+# Build (from the project root):
+#   docker build -t bankcore/account-service:latest -f docker/account-service/Dockerfile .
 
-# ─── Stage 1: builder ──────────────────────────────────────────────────────
-FROM python:3.12-slim AS builder
-
-WORKDIR /build
-
-# Install system deps needed for compilation (none for stdlib-only project)
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends gcc \
-    && rm -rf /var/lib/apt/lists/*
-
-# Copy requirements first for Docker layer caching
-# (dependencies change less often than source code)
-COPY requirements.txt .
-RUN pip install --no-cache-dir --prefix=/install -r requirements.txt
-
-# ─── Stage 2: runtime ──────────────────────────────────────────────────────
-FROM python:3.12-slim AS runtime
+FROM python:3.12-slim
 
 LABEL maintainer="BankCore Architecture Challenge"
 LABEL service="account-service"
 LABEL version="1.0.0"
+
+# Show each print at once in "docker logs"; don't write .pyc files
+ENV PYTHONUNBUFFERED=1
+ENV PYTHONDONTWRITEBYTECODE=1
 
 # Security: run as non-root user
 RUN addgroup --system bankcore && \
@@ -35,35 +22,23 @@ RUN addgroup --system bankcore && \
 
 WORKDIR /app
 
-# Copy installed packages from builder
-COPY --from=builder /install /usr/local
-
-# Copy application source
-COPY src/bankcore/ ./bankcore/
-COPY docker/account-service/entrypoint.sh ./entrypoint.sh
-COPY docker/account-service/server.py ./server.py
-
-# Create data directory for SQLite persistence
+# The volume mounted here inherits this owner
 RUN mkdir -p /app/data && chown bankcore:bankcore /app/data
 
-# Switch to non-root
+# Source code last: it changes most often
+COPY docker/account-service/entrypoint.sh docker/account-service/server.py ./
+COPY src/bankcore/ ./bankcore/
+
 USER bankcore
 
-# Environment configuration (overridable via docker run -e or compose)
+# Defaults, overridable with docker run -e or compose
 ENV BANKCORE_ENVIRONMENT=production
 ENV BANKCORE_DATABASE_URL=sqlite:////app/data/accounts.db
 ENV SERVICE_PORT=8001
 ENV SERVICE_HOST=0.0.0.0
 
-# Health check: lightweight Python HTTP check
 HEALTHCHECK --interval=10s --timeout=5s --start-period=5s --retries=3 \
-    CMD python -c "\
-import urllib.request, sys; \
-try: \
-    urllib.request.urlopen('http://localhost:8001/health', timeout=3); \
-    sys.exit(0) \
-except: \
-    sys.exit(1)"
+    CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/health', timeout=3)"]
 
 EXPOSE 8001
 

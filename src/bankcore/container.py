@@ -100,7 +100,7 @@ class BankCoreContainer:
         Uses FeeStrategyRegistry (Day 07 — OCP) to resolve the strategy.
         """
         strategy = FeeStrategyRegistry.get(strategy_name)
-        return FeeCalculator(strategy)
+        return FeeCalculator(strategy, alert_system=self._alert_system)
 
     def transaction_pipeline(
         self,
@@ -131,13 +131,14 @@ class BankCoreContainer:
             apply_fees=apply_fees,
             fee_calculator=calculator,
             max_per_window=max_per_window,
+            config=self._config,
         )
 
     # ------------------------------------------------------------------
     # Observer wiring
     # ------------------------------------------------------------------
 
-    def wire_default_observers(self) -> None:
+    def wire_default_observers(self, audit_log=None) -> None:
         """
         Register the standard set of AlertSystem observers.
 
@@ -148,7 +149,7 @@ class BankCoreContainer:
         alerts.subscribe_all(FraudDetector())
         alerts.subscribe_all(NotificationService())
         alerts.subscribe_all(BalanceMonitor())
-        alerts.subscribe_all(AuditLogger())
+        alerts.subscribe_all(AuditLogger(audit_log))   # Day 26: signed entries
 
     # ------------------------------------------------------------------
     # Accessors for shared infrastructure
@@ -182,11 +183,13 @@ class BankContainer:
     Uses BankCoreContainer internally for service wiring.
     """
 
-    def __init__(self, config=None, alert_system=None) -> None:
+    def __init__(self, config=None, alert_system=None, metrics=None) -> None:
         from bankcore.config_manager import ConfigManager
         from bankcore.alert_system import AlertSystem
+        from bankcore.infrastructure.monitoring.metrics import MetricsRegistry
         self._config       = config       or ConfigManager.get_instance()
         self._alert_system = alert_system or AlertSystem.get_instance()
+        self._metrics      = metrics if metrics is not None else MetricsRegistry.get_instance()
         self._core         = BankCoreContainer(
             config=self._config,
             alert_system=self._alert_system,
@@ -201,16 +204,30 @@ class BankContainer:
         return self._alert_system
 
     @property
+    def metrics(self):
+        return self._metrics
+
+    @property
     def transaction_service(self):
         return self._core.transaction_service()
 
+    def build_transaction_service(self, alert_system):
+        """A service that reports to the given system instead of the bank's own."""
+        return TransactionService(config=self._config, alert_system=alert_system)
+
     def build_pipeline(self, validate=True, log=True, rate_limit=True,
-                       apply_fees=True, max_per_window=None):
+                       apply_fees=True, max_per_window=None, alert_system=None):
         from bankcore.transaction_decorators import build_pipeline
         from bankcore.fee_calculator import FeeCalculator
         from bankcore.fee_strategy import ZeroFeeStrategy
-        svc  = self._core.transaction_service()
-        calc = FeeCalculator(ZeroFeeStrategy()) if not apply_fees else self._core.fee_calculator()
+        if alert_system is None:
+            svc  = self._core.transaction_service()
+            calc = self._core.fee_calculator()
+        else:
+            svc  = self.build_transaction_service(alert_system)
+            calc = FeeCalculator(alert_system=alert_system)
+        if not apply_fees:
+            calc = FeeCalculator(ZeroFeeStrategy())
         return build_pipeline(
             svc,
             validate=validate,
@@ -219,20 +236,21 @@ class BankContainer:
             apply_fees=apply_fees,
             fee_calculator=calc,
             max_per_window=max_per_window,
+            config=self._config,
         )
 
-    def register_standard_observers(self):
+    def register_standard_observers(self, audit_log=None):
         from bankcore.alert_system import (
             FraudDetector, NotificationService, BalanceMonitor, AuditLogger,
         )
         if hasattr(self._alert_system, "subscribe_all"):
             for obs in [FraudDetector(), NotificationService(),
-                        BalanceMonitor(), AuditLogger()]:
+                        BalanceMonitor(), AuditLogger(audit_log)]:
                 self._alert_system.subscribe_all(obs)
 
     @classmethod
-    def build(cls, config=None, alert_system=None, **kwargs) -> "BankContainer":
-        return cls(config=config, alert_system=alert_system)
+    def build(cls, config=None, alert_system=None, metrics=None, **kwargs) -> "BankContainer":
+        return cls(config=config, alert_system=alert_system, metrics=metrics)
 
     @classmethod
     def build_for_testing(cls) -> "BankContainer":

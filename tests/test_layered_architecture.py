@@ -176,7 +176,7 @@ class TestCreateAccountUseCase:
         assert result.data["initial_balance"] == 500.0
 
     def test_returns_account_id(self, app_service):
-        cmd    = CreateAccountCommand("Bob", "savings", 0.0, "system")
+        cmd    = CreateAccountCommand("Bob", "savings", 50.0, "system")
         result = app_service.create_account(cmd)
         assert "account_id" in result.data
         assert len(result.data["account_id"]) > 0
@@ -329,7 +329,9 @@ class TestTransferUseCase:
         app_service.transfer(TransferCommand(alice, bob, 50_000.0, "user"))
 
         assert metrics.counter("transfers_total").value == 0
-        assert metrics.counter("transfers_failed_total").value == 1
+        # The bank said no: a refusal, not a breakdown (Day 20)
+        assert metrics.counter("transfers_refused_total").value == 1
+        assert metrics.counter("transfers_failed_total").value == 0
         assert metrics.histogram("transfer_amount_eur").count == 0
 
 

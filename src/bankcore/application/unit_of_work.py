@@ -57,6 +57,7 @@ class UnitOfWork:
     def __init__(self, repository: "AccountRepositoryPort") -> None:
         self._repo    = repository
         self._dirty:  dict = {}   # account_id → account (modified)
+        self._new:    dict = {}   # account_id → account (must not exist yet)
         self._loaded: dict = {}   # account_id → account (original snapshot)
         self._committed = False
 
@@ -85,7 +86,7 @@ class UnitOfWork:
 
     def register_new(self, account) -> None:
         """Register a newly created account (not yet in the repository)."""
-        self._dirty[account.account_id] = account
+        self._new[account.account_id] = account
 
     def register_dirty(self, account) -> None:
         """Mark an account as modified — will be saved on commit."""
@@ -111,6 +112,8 @@ class UnitOfWork:
             self._repo.begin_transaction()
 
         try:
+            for account in self._new.values():
+                self._repo.add(account)
             for account in self._dirty.values():
                 self._repo.save(account)
         except Exception:
@@ -121,6 +124,7 @@ class UnitOfWork:
         if hasattr(self._repo, "commit"):
             self._repo.commit()
 
+        self._new.clear()
         self._dirty.clear()
         self._committed = True
 
@@ -132,6 +136,7 @@ class UnitOfWork:
         here is enough: nothing mutated on these copies ever reached the
         repository, so there is nothing in storage to undo.
         """
+        self._new.clear()
         self._dirty.clear()
         self._loaded.clear()
 
@@ -148,7 +153,7 @@ class UnitOfWork:
     def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
         if exc_type is None:
             # No exception — commit if not already done
-            if not self._committed and self._dirty:
+            if not self._committed and (self._dirty or self._new):
                 self.commit()
         else:
             # Exception occurred — rollback
@@ -161,14 +166,14 @@ class UnitOfWork:
 
     @property
     def dirty_count(self) -> int:
-        return len(self._dirty)
+        return len(self._dirty) + len(self._new)
 
     @property
     def loaded_count(self) -> int:
         return len(self._loaded)
 
     def is_dirty(self, account_id: str) -> bool:
-        return account_id in self._dirty
+        return account_id in self._dirty or account_id in self._new
 
 
 class TransferOperation:

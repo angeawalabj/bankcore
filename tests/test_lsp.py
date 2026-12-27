@@ -272,6 +272,13 @@ class TestCanWithdraw:
             if did:
                 account.deposit(amount, "LSP restore")
 
+    @pytest.mark.parametrize("account_type", ["current", "savings", "pro"])
+    @pytest.mark.parametrize("amount", [10_000.0, 10_000.01, 20_000.0, 50_000.0, 50_000.01])
+    def test_can_withdraw_respects_limits_on_large_balances(self, account_type, amount):
+        """With a comfortable balance, only the account's own limit can refuse."""
+        account = AccountFactory.create(account_type, "Test", 100_000.0)
+        assert account.can_withdraw(amount) == account.withdraw(amount)
+
     def test_can_withdraw_zero_always_false(self):
         for t in ["current", "savings", "pro"]:
             account = AccountFactory.create(t, "Test", 500.0)

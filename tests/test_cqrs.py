@@ -379,3 +379,107 @@ class TestCQRSFullFlow:
         assert "AccountOpened"  in event_types
         assert "MoneyDeposited" in event_types
         assert "MoneyWithdrawn" in event_types
+
+
+# ---------------------------------------------------------------------------
+# The write side protects the money
+# ---------------------------------------------------------------------------
+
+import sys as _sys
+import threading
+
+from bankcore.domain.domain_events import FeeCharged
+from bankcore.domain.event_sourcing.aggregate import AccountAggregate
+from bankcore.domain.value_objects import AccountId, Money
+
+
+def written_balance(facade, account_id):
+    return AccountAggregate.from_events(facade.event_store.get_events(account_id)).balance
+
+
+class TestWriteSideProtectsMoney:
+
+    def test_existing_number_cannot_be_opened_again(self, facade, alice):
+        result = facade.handle_command(OpenAccountCommand(alice, "Eve", "current", 5.0))
+        assert not result.success and "already exists" in result.error
+        assert facade.handle_query(GetAccountSummaryQuery(alice))["owner_name"] == "Alice"
+        assert facade.handle_query(GetBalanceQuery(alice)) == 2_000.0
+
+    def test_interrupted_transfer_moves_nothing(self, facade, alice, bob, monkeypatch):
+        import bankcore.domain.event_sourcing.event_store as module
+        real, calls = module._compute_checksum, []
+
+        def fails_on_the_credit(event):
+            calls.append(event)
+            if len(calls) == 2 + 2:   # two events re-read, the debit, then the credit
+                raise OSError("disk full")
+            return real(event)
+
+        monkeypatch.setattr(module, "_compute_checksum", fails_on_the_credit)
+        before = facade.event_store.total_event_count()
+        result = facade.handle_command(TransferCommand(alice, bob, 100.0))
+        monkeypatch.undo()
+        assert not result.success
+        assert facade.event_store.total_event_count() == before
+        assert written_balance(facade, alice) == 2_000.0
+
+    def test_transfer_to_oneself_is_refused(self, facade, alice):
+        assert not facade.handle_command(TransferCommand(alice, alice, 100.0)).success
+
+    def test_simultaneous_withdrawals_never_overdraw(self):
+        interval = _sys.getswitchinterval()
+        _sys.setswitchinterval(1e-6)
+        try:
+            for _ in range(20):
+                facade = CQRSFacade()
+                facade.handle_command(OpenAccountCommand("ACC-A", "Alice", "current", 100.0))
+                barrier, results = threading.Barrier(4), []
+
+                def withdraw():
+                    barrier.wait()
+                    results.append(facade.handle_command(WithdrawCommand("ACC-A", 80.0)).success)
+
+                threads = [threading.Thread(target=withdraw) for _ in range(4)]
+                for t in threads: t.start()
+                for t in threads: t.join()
+                assert sorted(results) == [False, False, False, True]
+                assert written_balance(facade, "ACC-A") == 20.0
+                assert facade.handle_query(GetBalanceQuery("ACC-A")) == 20.0
+        finally:
+            _sys.setswitchinterval(interval)
+
+
+class TestReadSideFollowsTheJournal:
+
+    def test_fees_are_shown(self, facade, alice):
+        facade.event_store.append(FeeCharged(
+            aggregate_id=AccountId(alice), fee_amount=Money.eur(10.0)
+        ))
+        facade.handle_command(DepositCommand(alice, 50.0))   # catches up with the fee too
+        assert facade.handle_query(GetBalanceQuery(alice)) == written_balance(facade, alice) == 2_040.0
+
+    def test_event_received_twice_counts_once(self, facade, alice):
+        facade.handle_command(DepositCommand(alice, 50.0))
+        updater = ProjectionUpdater(facade.read_store)
+        for stored in facade.event_store.get_events(alice):
+            updater.apply(stored.event, stored.aggregate_version)
+        assert facade.handle_query(GetBalanceQuery(alice)) == 2_050.0
+
+    def test_missing_event_is_not_ignored(self, facade, alice):
+        stored = facade.event_store.get_events(alice)[0]
+        with pytest.raises(LookupError, match="event 2 is missing"):
+            ProjectionUpdater(facade.read_store).apply(stored.event, 3)
+
+    def test_version_counts_settings_too(self, facade, bob):
+        version = facade.handle_query(GetAccountSummaryQuery(bob))["version"]
+        assert version == facade.event_store.get_version(bob) == 2
+
+    def test_rebuild_repairs_wrong_read_models(self, facade, alice, bob):
+        facade.handle_command(TransferCommand(alice, bob, 100.0))
+        queries = [GetBalanceQuery(alice), GetAccountSummaryQuery(bob),
+                   ListAccountsQuery(), GetTransactionHistoryQuery(bob)]
+        right = [facade.handle_query(q) for q in queries]
+        facade.read_store.get_balance(alice).balance = 1_000_000.0
+        facade.read_store.get_summary(bob).owner_name = "???"
+        facade.rebuild_read_models()
+        assert [facade.handle_query(q) for q in queries] == right

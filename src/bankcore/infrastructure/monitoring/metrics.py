@@ -20,11 +20,12 @@ Usage:
 """
 
 from __future__ import annotations
+import math
 import threading
-import time
-from collections import defaultdict
-from dataclasses import dataclass, field
+from collections import deque
 from typing import Optional
+
+from bankcore.application.ports import MetricsPort
 
 
 # ---------------------------------------------------------------------------
@@ -103,7 +104,7 @@ class Histogram:
     Provides:
     - count: number of observations
     - sum: total of all values
-    - percentile(p): approximate Pth percentile
+    - percentile(p): Pth percentile of the most recent values
     - buckets: distribution across predefined bounds
     """
 
@@ -114,22 +115,31 @@ class Histogram:
         name: str,
         description: str = "",
         buckets: list[float] = None,
+        max_values: int = 10_000,
     ) -> None:
         self.name        = name
         self.description = description
         self._buckets    = sorted(buckets or self.DEFAULT_BUCKETS)
-        self._values:    list[float] = []
+        # Count, sum and buckets cover everything; percentiles need the
+        # values themselves, so only the most recent ones are kept.
+        self._values     = deque(maxlen=max_values)
+        self._in_bucket  = {bound: 0 for bound in self._buckets}
+        self._count      = 0
         self._sum        = 0.0
         self._lock       = threading.Lock()
 
     def observe(self, value: float) -> None:
         with self._lock:
             self._values.append(value)
-            self._sum += value
+            self._count += 1
+            self._sum   += value
+            for bound in self._buckets:
+                if value <= bound:
+                    self._in_bucket[bound] += 1
 
     @property
     def count(self) -> int:
-        return len(self._values)
+        return self._count
 
     @property
     def sum(self) -> float:
@@ -137,25 +147,20 @@ class Histogram:
 
     @property
     def mean(self) -> float:
-        if not self._values:
-            return 0.0
-        return self._sum / len(self._values)
+        return self._sum / self._count if self._count else 0.0
 
     def percentile(self, p: float) -> float:
-        """Return approximate Pth percentile (0-100)."""
-        if not self._values:
+        """The value that p % of the observations do not exceed (0-100)."""
+        with self._lock:
+            sorted_vals = sorted(self._values)
+        if not sorted_vals:
             return 0.0
-        sorted_vals = sorted(self._values)
-        idx = int(len(sorted_vals) * p / 100)
-        idx = min(idx, len(sorted_vals) - 1)
-        return sorted_vals[idx]
+        rank = math.ceil(len(sorted_vals) * p / 100)
+        return sorted_vals[max(rank, 1) - 1]
 
     def bucket_counts(self) -> dict[float, int]:
         """Return count of values <= each bucket boundary."""
-        counts = {}
-        for bound in self._buckets:
-            counts[bound] = sum(1 for v in self._values if v <= bound)
-        return counts
+        return dict(self._in_bucket)
 
     def __repr__(self) -> str:
         return f"Histogram({self.name}: count={self.count}, mean={self.mean:.2f})"
@@ -165,7 +170,7 @@ class Histogram:
 # MetricsRegistry — Singleton
 # ---------------------------------------------------------------------------
 
-class MetricsRegistry:
+class MetricsRegistry(MetricsPort):
     """
     Central registry for all BankCore metrics.
     Singleton pattern (Day 01) — one registry per process.
@@ -184,8 +189,9 @@ class MetricsRegistry:
         if cls._instance is None:
             with cls._lock:
                 if cls._instance is None:
-                    cls._instance = cls()
-                    cls._instance._register_bankcore_defaults()
+                    instance = cls()
+                    instance._register_bankcore_defaults()
+                    cls._instance = instance   # publish once ready (Day 01)
         return cls._instance
 
     @classmethod
@@ -211,6 +217,16 @@ class MetricsRegistry:
         if name not in self._histograms:
             self._histograms[name] = Histogram(name, description)
         return self._histograms[name]
+
+    # ------------------------------------------------------------------
+    # MetricsPort — what the Application layer sees
+    # ------------------------------------------------------------------
+
+    def increment(self, name: str) -> None:
+        self.counter(name).inc()
+
+    def observe(self, name: str, value: float) -> None:
+        self.histogram(name).observe(value)
 
     # ------------------------------------------------------------------
     # Snapshot
@@ -241,7 +257,8 @@ class MetricsRegistry:
     def _register_bankcore_defaults(self) -> None:
         """Pre-register all BankCore metrics with descriptions."""
         self.counter("transfers_total",       "Total number of completed transfers")
-        self.counter("transfers_failed_total","Total number of failed transfers")
+        self.counter("transfers_failed_total","Transfers broken by a technical failure")
+        self.counter("transfers_refused_total", "Transfers refused by a banking rule")
         self.counter("deposits_total",        "Total number of deposits")
         self.counter("withdrawals_total",     "Total number of withdrawals")
         self.counter("cache_hits_total",      "Cache hits")

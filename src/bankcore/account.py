@@ -5,12 +5,13 @@ Day 06 SRP update: TransactionHistory extracted from Account.
 Account's single responsibility: enforce business rules for money movement.
 """
 
-import uuid
 from abc import ABC, abstractmethod
 from datetime import date
 from typing import Optional
 
+from bankcore.domain.amounts import is_positive_amount, is_valid_balance
 from bankcore.transaction_history import TransactionHistory
+from bankcore.domain.identifiers import new_id
 from bankcore.interfaces import Readable, Transactable
 
 
@@ -21,11 +22,12 @@ class Account(Readable, Transactable, ABC):
     """
 
     def __init__(self, owner_name: str, initial_deposit: float = 0.0) -> None:
-        if initial_deposit < 0:
-            raise ValueError("Initial deposit cannot be negative.")
+        if not is_valid_balance(initial_deposit) or initial_deposit < 0:
+            raise ValueError("Initial deposit must be a number, zero or more.")
 
-        self.account_id: str  = str(uuid.uuid4())[:8].upper()
+        self.account_id: str  = new_id()
         self.owner_name: str  = owner_name
+        self.owner_id: str    = new_id()   # a new person, unless told otherwise
         self._balance: float  = initial_deposit
         self.created_at: date = date.today()
         self._history         = TransactionHistory()
@@ -64,7 +66,7 @@ class Account(Readable, Transactable, ABC):
         No side effects — safe to call for UI validation or fee checks.
         Subclasses may override for type-specific logic (Day 08 — LSP).
         """
-        if amount <= 0:
+        if not is_positive_amount(amount):
             return False
         return self._balance - amount >= self.min_possible_balance
 
@@ -77,7 +79,7 @@ class Account(Readable, Transactable, ABC):
         Credit the account.
         Returns True on success, False if amount is invalid.
         """
-        if amount <= 0:
+        if not is_positive_amount(amount):
             return False
         self._balance += amount
         self._record(description, amount)
@@ -104,6 +106,7 @@ class Account(Readable, Transactable, ABC):
         return {
             "account_id":        self.account_id,
             "owner_name":        self.owner_name,
+            "owner_id":          self.owner_id,
             "account_type":      self.account_type,
             "balance":           self._balance,
             "created_at":        self.created_at.isoformat(),
@@ -156,8 +159,12 @@ class CurrentAccount(Account):
     def min_possible_balance(self) -> float:
         return 0.0   # No overdraft: balance cannot go below zero
 
+    def can_withdraw(self, amount: float) -> bool:
+        """Override: the withdrawal limit applies on top of the balance."""
+        return amount <= self.daily_limit and super().can_withdraw(amount)
+
     def withdraw(self, amount: float, description: str = "Withdrawal") -> bool:
-        if amount <= 0:
+        if not is_positive_amount(amount):
             return False
         if amount > self._balance:
             return False   # No overdraft for current accounts
@@ -201,12 +208,12 @@ class SavingsAccount(Account):
 
     def can_withdraw(self, amount: float) -> bool:
         """Override: savings account must maintain min_balance."""
-        if amount <= 0:
+        if not is_positive_amount(amount):
             return False
         return self._balance - amount >= self.min_balance
 
     def withdraw(self, amount: float, description: str = "Withdrawal") -> bool:
-        if amount <= 0:
+        if not is_positive_amount(amount):
             return False
         if self._balance - amount < self.min_balance:
             return False   # Minimum balance must be maintained
@@ -261,7 +268,7 @@ class ProAccount(Account):
 
     def can_withdraw(self, amount: float) -> bool:
         """Override: pro accounts allow overdraft down to overdraft_limit."""
-        if amount <= 0:
+        if not is_positive_amount(amount):
             return False
         if amount > self.daily_limit:
             return False
@@ -272,7 +279,7 @@ class ProAccount(Account):
         return max(0.0, -self._balance)
 
     def withdraw(self, amount: float, description: str = "Withdrawal") -> bool:
-        if amount <= 0:
+        if not is_positive_amount(amount):
             return False
         if amount > self.daily_limit:
             return False

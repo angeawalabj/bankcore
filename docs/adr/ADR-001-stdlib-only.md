@@ -21,7 +21,7 @@ bibliothèques externes impacte directement ce que le projet démontre :
 **Utiliser exclusivement la bibliothèque standard Python (stdlib).**
 
 Seules exceptions autorisées :
-- `pytest` : framework de test (outil de vérification, pas d'architecture)
+- `pytest` et `pytest-cov` : tests et couverture (outils de vérification, pas d'architecture)
 - `pyyaml` : parsing du docker-compose.yml dans les tests
 
 ---
@@ -52,7 +52,5 @@ Seules exceptions autorisées :
 
 ## Validation
 
-**J01-J29 :** 1000+ tests, 0 dépendance externe autre que pytest/pyyaml.
-Le projet démontre que des patterns de niveau enterprise sont implémentables
-sans framework — et qu'un architecte doit comprendre les patterns
-indépendamment des outils qui les implémentent.
+`tests/test_decisions.py` lit tous les `import` de `src/` et de `docker/`, et refuse ceux qui ne viennent
+ni de Python ni de BankCore.

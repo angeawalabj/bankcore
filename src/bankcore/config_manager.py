@@ -61,8 +61,12 @@ class ConfigManager:
                 # Second check inside the lock — another thread may have
                 # created the instance while we were waiting for the lock.
                 if cls._instance is None:
-                    cls._instance = cls()
-                    cls._instance.load_from_env()
+                    instance = cls()
+                    instance.load_from_env()
+                    # Publish only once fully loaded: other threads skip the
+                    # lock as soon as _instance is set, and a failed load
+                    # must not leave a half-configured instance behind.
+                    cls._instance = instance
         return cls._instance
 
     def get(self, key: str, default: Any = None) -> Any:

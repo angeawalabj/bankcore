@@ -7,7 +7,7 @@ Each decorator has one responsibility:
   - ValidationDecorator : input sanity checks before any operation
   - LoggingDecorator    : structured timing + event logging
   - RateLimitDecorator  : per-account transaction frequency cap
-  - FeeDecorator        : calculate and debit fees before transfer
+  - FeeDecorator        : check fees are covered, charge them after transfer
 
 Stack them in any order. The client calls the outermost decorator
 and has no idea how many layers exist underneath.
@@ -25,6 +25,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta
 
 from bankcore.config_manager import ConfigManager
+from bankcore.domain.amounts import is_positive_amount
 from bankcore.events import BankEvent, EventType
 from bankcore.fee_calculator import FeeCalculator
 from bankcore.fee_strategy import StandardFeeStrategy
@@ -49,28 +50,28 @@ class ValidationDecorator(TransactionDecorator):
     the wrapped processor is never called.
     """
 
-    def __init__(self, processor: TransactionProcessor) -> None:
+    def __init__(self, processor: TransactionProcessor, config=None) -> None:
         super().__init__(processor)
-        self._config = ConfigManager.get_instance()
+        self._config = config or ConfigManager.get_instance()
 
     def deposit(self, account, amount: float) -> dict:
         if account is None:
             return {"success": False, "reason": "Account is required."}
-        if not isinstance(amount, (int, float)) or amount <= 0:
+        if not isinstance(amount, (int, float)) or not is_positive_amount(amount):
             return {"success": False, "reason": f"Invalid amount: {amount!r}. Must be positive."}
         return self._wrapped.deposit(account, amount)
 
     def withdraw(self, account, amount: float) -> dict:
         if account is None:
             return {"success": False, "reason": "Account is required."}
-        if not isinstance(amount, (int, float)) or amount <= 0:
+        if not isinstance(amount, (int, float)) or not is_positive_amount(amount):
             return {"success": False, "reason": f"Invalid amount: {amount!r}. Must be positive."}
         return self._wrapped.withdraw(account, amount)
 
     def transfer(self, from_account, to_account, amount: float) -> dict:
         if from_account is None or to_account is None:
             return {"success": False, "reason": "Both accounts are required."}
-        if not isinstance(amount, (int, float)) or amount <= 0:
+        if not isinstance(amount, (int, float)) or not is_positive_amount(amount):
             return {"success": False, "reason": f"Invalid amount: {amount!r}. Must be positive."}
 
         max_amount = self._config.get("limits.max_transfer_amount", 50_000.0)
@@ -171,9 +172,10 @@ class RateLimitDecorator(TransactionDecorator):
         processor: TransactionProcessor,
         max_per_window: int | None = None,
         window_seconds: int = 60,
+        config=None,
     ) -> None:
         super().__init__(processor)
-        self._config    = ConfigManager.get_instance()
+        self._config    = config or ConfigManager.get_instance()
         self._max       = max_per_window or self._config.get(
             "limits.max_daily_transactions", 5
         )
@@ -237,13 +239,12 @@ class FeeDecorator(TransactionDecorator):
     in BankCore's current model — Day 07 will make this configurable).
 
     Flow:
-      1. Calculate fee via FeeCalculator (Day 04 Strategy)
-      2. Debit fee from source account
-      3. Delegate the original transfer to the wrapped processor
-      4. Annotate the result with fee information
+      1. Estimate the fee (Day 04 Strategy) — no side effects
+      2. Refuse if the source cannot cover the amount AND the fee
+      3. Delegate the transfer to the wrapped processor
+      4. Charge the fee only if the transfer succeeded
 
-    If the source account cannot cover both the transfer amount AND
-    the fee, the operation is rejected before any money moves.
+    A refused transfer is therefore never charged, whatever the reason.
     """
 
     def __init__(
@@ -255,32 +256,32 @@ class FeeDecorator(TransactionDecorator):
         self._calculator = fee_calculator or FeeCalculator(StandardFeeStrategy())
 
     def transfer(self, from_account, to_account, amount: float) -> dict:
-        # Calculate fee first — no side effects yet
-        fee_result = self._calculator.apply_fee(from_account, amount, "transfer")
+        # Estimate first: no money moves and no event is published yet
+        fee = self._calculator.estimate(amount, from_account.account_type)
 
-        if fee_result.fee > 0:
-            # Attempt to debit the fee from the source account
-            fee_paid = from_account.withdraw(
-                fee_result.fee,
-                description=f"Transfer fee ({fee_result.strategy_name})",
-            )
-            if not fee_paid:
-                return {
-                    "success": False,
-                    "reason": (
-                        f"Insufficient funds to cover transfer amount "
-                        f"({amount:.2f} EUR) plus fee ({fee_result.fee:.2f} EUR)."
-                    ),
-                }
+        if from_account.balance - amount - fee < from_account.min_possible_balance:
+            return {
+                "success": False,
+                "reason": (
+                    f"Insufficient funds to cover transfer amount "
+                    f"({amount:.2f} EUR) plus fee ({fee:.2f} EUR)."
+                ),
+            }
 
-        # Delegate the actual transfer
         result = self._wrapped.transfer(from_account, to_account, amount)
 
-        # Annotate result with fee details
+        # Charge only once the transfer has gone through
         if result.get("success"):
-            result["fee"]           = fee_result.fee
-            result["fee_strategy"]  = fee_result.strategy_name
-            result["net_to_sender"] = amount + fee_result.fee
+            fee_result = self._calculator.apply_fee(from_account, amount, "transfer")
+            if fee_result.fee > 0:
+                from_account.withdraw(
+                    fee_result.fee,
+                    description=f"Transfer fee ({fee_result.strategy_name})",
+                )
+            result["fee"]                = fee_result.fee
+            result["fee_strategy"]       = fee_result.strategy_name
+            result["net_to_sender"]      = amount + fee_result.fee
+            result["from_balance_after"] = from_account.balance
 
         return result
 
@@ -298,6 +299,7 @@ def build_pipeline(
     apply_fees: bool = True,
     fee_calculator: FeeCalculator | None = None,
     max_per_window: int | None = None,
+    config=None,
 ) -> TransactionProcessor:
     """
     Assemble a TransactionProcessor pipeline with the standard decorator stack.
@@ -310,6 +312,9 @@ def build_pipeline(
       - Production: all True
       - Internal transfers: apply_fees=False
 
+    config is handed to every layer that needs it (Day 10 — DIP).
+    Without it, layers fall back to the global ConfigManager.
+
     Usage:
         pipeline = build_pipeline(TransactionService())
         result   = pipeline.transfer(alice, bob, 500.0)
@@ -320,13 +325,13 @@ def build_pipeline(
         processor = FeeDecorator(processor, fee_calculator)
 
     if validate:
-        processor = ValidationDecorator(processor)
+        processor = ValidationDecorator(processor, config)
 
     if log:
         processor = LoggingDecorator(processor)
 
     if rate_limit:
-        processor = RateLimitDecorator(processor, max_per_window)
+        processor = RateLimitDecorator(processor, max_per_window, config=config)
 
     return processor
 

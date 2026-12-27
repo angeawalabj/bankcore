@@ -202,12 +202,15 @@ class MetricsHealthCheck(HealthCheck):
         snapshot = self._registry.snapshot()
         latency  = (time.monotonic() - start) * 1000
 
-        transfers_failed = snapshot["counters"].get("transfers_failed_total", 0)
-        transfers_total  = snapshot["counters"].get("transfers_total", 0)
-        error_rate = (
-            transfers_failed / transfers_total
-            if transfers_total > 0 else 0.0
+        # A refusal (not enough money...) is an attempt, not a breakdown
+        counters = snapshot["counters"]
+        failed   = counters.get("transfers_failed_total", 0)
+        attempts = (
+            counters.get("transfers_total", 0)
+            + counters.get("transfers_refused_total", 0)
+            + failed
         )
+        error_rate = failed / attempts if attempts > 0 else 0.0
 
         status = "ok"
         if error_rate > 0.05:
@@ -221,9 +224,9 @@ class MetricsHealthCheck(HealthCheck):
             latency_ms=latency,
             message=f"Error rate: {error_rate:.1%}",
             details={
-                "transfers_total":  transfers_total,
+                "transfers_total":  counters.get("transfers_total", 0),
+                "attempts":         attempts,
                 "error_rate":       round(error_rate, 4),
-                "cache_hit_rate":   snapshot["counters"].get("cache_hits_total", 0),
             },
         )
 

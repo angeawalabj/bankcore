@@ -21,12 +21,12 @@ Design decisions:
 
 from __future__ import annotations
 import sqlite3
-import uuid
-from datetime import datetime
+from datetime import date, datetime
 from typing import Optional, List
 
-from bankcore.application.ports import AccountRepositoryPort
+from bankcore.application.ports import AccountRepositoryPort, DuplicateAccountError
 from bankcore.infrastructure.persistence.schema import create_schema, get_connection
+from bankcore.transaction_history import TransactionHistory, TransactionRecord
 
 
 class SQLiteAccountRepository(AccountRepositoryPort):
@@ -58,26 +58,48 @@ class SQLiteAccountRepository(AccountRepositoryPort):
         Insert or update an account row.
         Also ensures an owner row exists (auto-created if needed).
         """
-        self._ensure_owner(account.owner_name)
+        self._write(account, """
+            ON CONFLICT(account_id) DO UPDATE SET
+                balance              = excluded.balance,
+                min_possible_balance = excluded.min_possible_balance,
+                interest_rate        = excluded.interest_rate,
+                daily_limit          = excluded.daily_limit,
+                updated_at           = excluded.updated_at
+        """)
+
+    def add(self, account) -> None:
+        """Insert a new account. The database itself refuses a taken number."""
+        if self.exists(account.account_id):
+            raise DuplicateAccountError(account.account_id)
+        try:
+            self._write(account)
+        except sqlite3.IntegrityError:
+            if self._autocommit:
+                self._conn.rollback()
+            if self.exists(account.account_id):   # taken since we looked
+                raise DuplicateAccountError(account.account_id) from None
+            raise
+
+    def _write(self, account, on_conflict: str = "") -> None:
+        self._ensure_owner(account.owner_id, account.owner_name)
 
         now = datetime.now().isoformat()
 
         self._conn.execute("""
             INSERT INTO account
                 (account_id, owner_id, account_type, balance,
-                 min_possible_balance, status, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, 'ACTIVE', ?, ?)
-            ON CONFLICT(account_id) DO UPDATE SET
-                balance              = excluded.balance,
-                min_possible_balance = excluded.min_possible_balance,
-                updated_at           = excluded.updated_at
-        """, (
+                 min_possible_balance, interest_rate, daily_limit,
+                 status, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?)
+        """ + on_conflict, (
             account.account_id,
-            self._owner_id(account.owner_name),
+            account.owner_id,
             account.account_type,
             account.balance,
             account.min_possible_balance,
-            now, now,
+            getattr(account, "interest_rate", None),
+            getattr(account, "daily_limit", None),
+            account.created_at.isoformat(), now,
         ))
 
         # Sync transaction history
@@ -121,16 +143,24 @@ class SQLiteAccountRepository(AccountRepositoryPort):
 
     def find_all(self) -> List[object]:
         rows = self._conn.execute(
-            "SELECT * FROM account WHERE status = 'ACTIVE' ORDER BY created_at"
+            "SELECT * FROM account WHERE status = 'ACTIVE' ORDER BY created_at, rowid"
         ).fetchall()
         return [self._reconstruct(dict(r)) for r in rows]
 
     def find_by_owner(self, owner_name: str) -> List[object]:
-        owner_id = self._owner_id(owner_name)
-        if owner_id is None:
-            return []
+        """By name: several people may share it. See find_by_owner_id()."""
         rows = self._conn.execute(
-            "SELECT * FROM account WHERE owner_id = ? AND status = 'ACTIVE'",
+            "SELECT account.* FROM account JOIN owner USING (owner_id) "
+            "WHERE owner.full_name = ? AND status = 'ACTIVE' "
+            "ORDER BY account.created_at, account.rowid",
+            (owner_name,)
+        ).fetchall()
+        return [self._reconstruct(dict(r)) for r in rows]
+
+    def find_by_owner_id(self, owner_id: str) -> List[object]:
+        """Closed accounts included: their owner is still a known customer."""
+        rows = self._conn.execute(
+            "SELECT * FROM account WHERE owner_id = ? ORDER BY created_at, rowid",
             (owner_id,)
         ).fetchall()
         return [self._reconstruct(dict(r)) for r in rows]
@@ -144,6 +174,46 @@ class SQLiteAccountRepository(AccountRepositoryPort):
         return self._conn.execute(
             "SELECT 1 FROM account WHERE account_id = ?", (account_id,)
         ).fetchone() is not None
+
+    def close(self, account_id: str) -> None:
+        """Mark an account as closed. Its row and history are kept."""
+        self._conn.execute(
+            "UPDATE account SET status = 'CLOSED', updated_at = ? WHERE account_id = ?",
+            (datetime.now().isoformat(), account_id),
+        )
+        if self._autocommit:
+            self._conn.commit()
+
+    def is_closed(self, account_id: str) -> bool:
+        return self._conn.execute(
+            "SELECT 1 FROM account WHERE account_id = ? AND status = 'CLOSED'",
+            (account_id,),
+        ).fetchone() is not None
+
+    def find_operation(self, operation_id: str) -> Optional[dict]:
+        row = self._conn.execute(
+            "SELECT operation_id, account_id, amount, status "
+            "FROM operation WHERE operation_id = ?", (operation_id,)
+        ).fetchone()
+        return dict(row) if row else None
+
+    def save_with_operation(self, account, operation: dict) -> None:
+        """
+        Save the account and the movement that changed it in one
+        transaction. Apart, a crash in between could apply it twice.
+        """
+        self.begin_transaction()
+        try:
+            self.save(account)
+            self._conn.execute("""
+                INSERT INTO operation (operation_id, account_id, amount, status)
+                VALUES (:operation_id, :account_id, :amount, :status)
+                ON CONFLICT(operation_id) DO UPDATE SET status = excluded.status
+            """, operation)
+        except Exception:
+            self.rollback()
+            raise
+        self.commit()
 
     # ------------------------------------------------------------------
     # Transaction history sync
@@ -204,25 +274,14 @@ class SQLiteAccountRepository(AccountRepositoryPort):
     # Owner management
     # ------------------------------------------------------------------
 
-    def _ensure_owner(self, owner_name: str) -> str:
-        """Create owner row if it doesn't exist. Return owner_id."""
-        existing = self._owner_id(owner_name)
-        if existing:
-            return existing
-
-        owner_id = str(uuid.uuid4())[:8].upper()
+    def _ensure_owner(self, owner_id: str, owner_name: str) -> None:
+        """Create the owner row if this person is new. The name proves nothing."""
         now = datetime.now().isoformat()
         self._conn.execute(
-            "INSERT INTO owner (owner_id, full_name, created_at, updated_at) VALUES (?, ?, ?, ?)",
+            "INSERT OR IGNORE INTO owner (owner_id, full_name, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?)",
             (owner_id, owner_name, now, now)
         )
-        return owner_id
-
-    def _owner_id(self, owner_name: str) -> Optional[str]:
-        row = self._conn.execute(
-            "SELECT owner_id FROM owner WHERE full_name = ?", (owner_name,)
-        ).fetchone()
-        return row[0] if row else None
 
     # ------------------------------------------------------------------
     # Object reconstruction
@@ -252,12 +311,52 @@ class SQLiteAccountRepository(AccountRepositoryPort):
 
         # Override the generated account_id with the stored one
         account.__dict__["account_id"] = row["account_id"]
+        account.owner_id = row["owner_id"]
 
         # Sync balance from database (authoritative source)
         # We use internal _balance to avoid triggering business logic
         account._balance = row["balance"]
 
+        self._restore_settings(account, row)
+        account.created_at = date.fromisoformat(row["created_at"][:10])
+        account._history = self._load_history(row["account_id"])
+
         return account
+
+    def _load_history(self, account_id: str) -> TransactionHistory:
+        """Rebuild the account's history, in the order it was written."""
+        rows = self._conn.execute("""
+            SELECT tx_id, amount, description, created_at, balance_after
+            FROM "transaction"
+            WHERE account_id = ?
+            ORDER BY rowid
+        """, (account_id,)).fetchall()
+        return TransactionHistory.from_records([
+            TransactionRecord(
+                transaction_id=row["tx_id"],
+                amount=row["amount"],
+                description=row["description"],
+                date=date.fromisoformat(row["created_at"][:10]),
+                balance_after=row["balance_after"],
+            )
+            for row in rows
+        ])
+
+    def _restore_settings(self, account, row: dict) -> None:
+        """
+        Put back what was agreed with this customer. Without it, the
+        account silently returns to the default settings of its type.
+        """
+        settings = {
+            "interest_rate":   row["interest_rate"],
+            "daily_limit":     row["daily_limit"],
+            # Both are what min_possible_balance means for their type
+            "min_balance":     row["min_possible_balance"],
+            "overdraft_limit": row["min_possible_balance"],
+        }
+        for name, value in settings.items():
+            if value is not None and hasattr(account, name):
+                setattr(account, name, value)
 
     def _owner_name(self, owner_id: str) -> str:
         row = self._conn.execute(
@@ -318,7 +417,7 @@ class SQLiteAccountRepository(AccountRepositoryPort):
             SELECT tx_id, amount, balance_after, description, tx_type, created_at
             FROM "transaction"
             WHERE account_id = ?
-            ORDER BY created_at DESC
+            ORDER BY created_at DESC, rowid DESC
         """, (account_id,)).fetchall()
         return [dict(r) for r in rows]
 

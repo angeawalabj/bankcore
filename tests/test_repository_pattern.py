@@ -583,3 +583,79 @@ class TestCrossRepositoryConsistency:
 
         spec = InterestEligibleSpec()
         assert mem.count_spec(spec) == sqlite_repo.count_spec(spec)
+
+
+# ---------------------------------------------------------------------------
+# Save first, announce second
+# ---------------------------------------------------------------------------
+
+class TestAnnounceOnlyWhatIsSaved:
+    """An SMS cannot be rolled back: nothing is announced before the save."""
+
+    @pytest.fixture
+    def bank(self):
+        from types import SimpleNamespace
+        from bankcore.application.commands import CreateAccountCommand
+        from bankcore.application.use_cases import BankApplicationService
+        from bankcore.container import BankContainer
+        from bankcore.protocols import FakeConfig
+
+        timeline = []
+
+        class FragileRepository(SQLiteAccountRepository):
+            failing = False
+
+            def save(self, account):
+                if self.failing:
+                    raise OSError("power cut")
+                super().save(account)
+                timeline.append("saved")
+
+        class Alerts:
+            def publish(self, event):
+                timeline.append(event.event_type)
+                return 0
+
+        repo = FragileRepository(get_connection(":memory:"))
+        app = BankApplicationService(
+            BankContainer(config=FakeConfig(), alert_system=Alerts()), registry=repo)
+        alice, bob = (
+            app.create_account(CreateAccountCommand(n, "current", 500.0, "t")).data["account_id"]
+            for n in ("Alice", "Bob")
+        )
+        timeline.clear()
+        return SimpleNamespace(app=app, repo=repo, timeline=timeline, alice=alice, bob=bob)
+
+    def _run(self, bank, operation, amount=100.0):
+        from bankcore.application.commands import (
+            DepositCommand, TransferCommand, WithdrawCommand,
+        )
+        if operation == "transfer":
+            return bank.app.transfer(TransferCommand(bank.alice, bank.bob, amount, "t"))
+        command = {"deposit": DepositCommand, "withdraw": WithdrawCommand}[operation]
+        return getattr(bank.app, operation)(command(bank.alice, amount, "t"))
+
+    @pytest.mark.parametrize("operation, expected", [
+        ("deposit",  ["saved", "transaction.deposit"]),
+        ("withdraw", ["saved", "transaction.withdrawal"]),
+        ("transfer", ["saved", "saved", "transaction.transfer"]),
+    ])
+    def test_announced_once_after_the_save(self, bank, operation, expected):
+        assert self._run(bank, operation).success
+        assert bank.timeline == expected
+
+    @pytest.mark.parametrize("operation", ["deposit", "withdraw", "transfer"])
+    def test_nothing_is_announced_when_the_save_fails(self, bank, operation):
+        bank.repo.failing = True
+        with pytest.raises(OSError):
+            self._run(bank, operation)
+        assert bank.timeline == []
+
+        # The lost operation must not resurface with the next one
+        bank.repo.failing = False
+        assert self._run(bank, "deposit").success
+        assert bank.timeline == ["saved", "transaction.deposit"]
+
+    def test_refused_transfer_announces_nothing(self, bank):
+        assert not self._run(bank, "transfer", amount=9_000.0).success
+        assert bank.timeline == []

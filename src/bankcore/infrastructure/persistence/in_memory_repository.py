@@ -35,6 +35,8 @@ class InMemoryAccountRepository(AccountRepositoryPort):
 
     def __init__(self) -> None:
         self._store: dict[str, object] = {}
+        self._closed: set[str] = set()   # kept in the store, but no longer listed
+        self._operations: dict[str, dict] = {}   # movements already handled (Day 23)
 
     def save(self, account) -> None:
         """Insert or update an account by its ID."""
@@ -44,20 +46,41 @@ class InMemoryAccountRepository(AccountRepositoryPort):
         return self._store.get(account_id)
 
     def find_all(self) -> List[object]:
-        return list(self._store.values())
+        return [a for a in self._store.values() if a.account_id not in self._closed]
 
     def find_by_owner(self, owner_name: str) -> List[object]:
         name = owner_name.strip().lower()
         return [
-            a for a in self._store.values()
+            a for a in self.find_all()
             if a.owner_name.lower() == name
         ]
 
+    def find_by_owner_id(self, owner_id: str) -> List[object]:
+        """Closed accounts included: their owner is still a known customer."""
+        return [a for a in self._store.values() if a.owner_id == owner_id]
+
     def count(self) -> int:
-        return len(self._store)
+        return len(self.find_all())
 
     def exists(self, account_id: str) -> bool:
         return account_id in self._store
+
+    def close(self, account_id: str) -> None:
+        """Mark an account as closed. It can still be read by its ID."""
+        if account_id in self._store:
+            self._closed.add(account_id)
+
+    def is_closed(self, account_id: str) -> bool:
+        return account_id in self._closed
+
+    def find_operation(self, operation_id: str) -> Optional[dict]:
+        found = self._operations.get(operation_id)
+        return dict(found) if found else None
+
+    def save_with_operation(self, account, operation: dict) -> None:
+        """Keep the account and the movement that changed it, together."""
+        self.save(account)
+        self._operations[operation["operation_id"]] = dict(operation)
 
     def find(self, spec=None, page: int = 1, page_size: int = 20):
         """
@@ -66,7 +89,7 @@ class InMemoryAccountRepository(AccountRepositoryPort):
         """
         from bankcore.application.specifications import AllSpec, Page
         spec = spec or AllSpec()
-        matching = [a for a in self._store.values() if spec.is_satisfied_by(a)]
+        matching = [a for a in self.find_all() if spec.is_satisfied_by(a)]
         total = len(matching)
         start = (page - 1) * page_size
         end   = start + page_size
@@ -76,7 +99,7 @@ class InMemoryAccountRepository(AccountRepositoryPort):
         """Return first account matching spec, or None."""
         from bankcore.application.specifications import AllSpec
         spec = spec or AllSpec()
-        for account in self._store.values():
+        for account in self.find_all():
             if spec.is_satisfied_by(account):
                 return account
         return None
@@ -85,18 +108,21 @@ class InMemoryAccountRepository(AccountRepositoryPort):
         """Count accounts matching a specification."""
         from bankcore.application.specifications import AllSpec
         spec = spec or AllSpec()
-        return sum(1 for a in self._store.values() if spec.is_satisfied_by(a))
+        return sum(1 for a in self.find_all() if spec.is_satisfied_by(a))
 
     def delete(self, account_id: str) -> bool:
         """Remove an account. Returns True if it existed."""
         if account_id in self._store:
             del self._store[account_id]
+            self._closed.discard(account_id)
             return True
         return False
 
     def clear(self) -> None:
         """Remove all accounts. For testing only."""
         self._store.clear()
+        self._closed.clear()
+        self._operations.clear()
 
     def __len__(self) -> int:
         return len(self._store)

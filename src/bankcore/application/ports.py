@@ -26,6 +26,13 @@ if TYPE_CHECKING:
     from bankcore.domain.domain_events import DomainEvent
 
 
+class DuplicateAccountError(Exception):
+    """A new account arrived with a number that is already taken."""
+
+    def __init__(self, account_id: str) -> None:
+        super().__init__(f"Account {account_id} already exists.")
+
+
 class AccountRepositoryPort(ABC):
     """
     Port: what the Application layer needs to persist accounts.
@@ -41,6 +48,15 @@ class AccountRepositoryPort(ABC):
     def save(self, account: "Account") -> None:
         """Persist or update an account."""
 
+    def add(self, account: "Account") -> None:
+        """
+        Persist a NEW account. Raises DuplicateAccountError if its number is
+        taken: save() would silently replace someone else's account.
+        """
+        if self.exists(account.account_id):
+            raise DuplicateAccountError(account.account_id)
+        self.save(account)
+
     @abstractmethod
     def find_by_id(self, account_id: str) -> Optional["Account"]:
         """Return the account with this ID, or None if not found."""
@@ -52,6 +68,18 @@ class AccountRepositoryPort(ABC):
     @abstractmethod
     def find_by_owner(self, owner_name: str) -> List["Account"]:
         """Return all accounts belonging to an owner."""
+
+    def find_by_owner_id(self, owner_id: str) -> List["Account"]:
+        """Return all accounts of one person. Names can be shared, not this."""
+        return [a for a in self.find_all() if a.owner_id == owner_id]
+
+    def find_operation(self, operation_id: str) -> Optional[dict]:
+        """Return an operation already handled, or None (Day 23)."""
+        raise NotImplementedError
+
+    def save_with_operation(self, account: "Account", operation: dict) -> None:
+        """Persist the account and the numbered operation that changed it, together."""
+        raise NotImplementedError
 
     @abstractmethod
     def count(self) -> int:
@@ -74,6 +102,23 @@ class NotificationPort(ABC):
     @abstractmethod
     def notify(self, event: "DomainEvent") -> None:
         """Dispatch a domain event to all registered handlers."""
+
+
+class MetricsPort(ABC):
+    """
+    Port: what the Application layer needs to measure its activity.
+
+    A Use Case says "one more transfer" — it does NOT know who keeps
+    the count, nor on which dashboard it ends up (Day 20).
+    """
+
+    @abstractmethod
+    def increment(self, name: str) -> None:
+        """Add one to the named counter."""
+
+    @abstractmethod
+    def observe(self, name: str, value: float) -> None:
+        """Record one measured value (a duration, an amount...)."""
 
 
 class DomainEventStorePort(ABC):

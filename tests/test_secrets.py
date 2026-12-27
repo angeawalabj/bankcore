@@ -270,15 +270,10 @@ class TestSecretsAwareMixin:
         audit_log = factory.create_audit_log(provider)
         assert isinstance(audit_log, ImmutableAuditLog)
 
-    def test_create_audit_log_uses_default_when_key_missing(self):
-        class MyFactory(SecretsAwareMixin):
-            pass
-
-        provider  = InMemorySecretsProvider()   # no keys
-        factory   = MyFactory()
-        audit_log = factory.create_audit_log(provider)
-        # Falls back to default key — still creates a valid audit log
-        assert isinstance(audit_log, ImmutableAuditLog)
+    def test_no_key_no_audit_log(self):
+        """A default key would be public: better not to start."""
+        with pytest.raises(SecretNotFoundError):
+            SecretsAwareMixin().create_audit_log(InMemorySecretsProvider())
 
     def test_audit_log_signed_with_provider_key(self):
         """
@@ -356,3 +351,141 @@ class TestSecretsIntegration:
         # Empty provider falls back to default
         empty_provider = InMemorySecretsProvider()
         assert get_hmac_key(empty_provider) == "default-key"
+
+
+# ---------------------------------------------------------------------------
+# Rotation, files, and values that must not leak
+# ---------------------------------------------------------------------------
+
+import dataclasses
+
+from bankcore.infrastructure.secrets.secrets_provider import (
+    FileSecretsProvider, FirstFoundSecretsProvider, SecretAccessError,
+)
+
+KEY = SecretKeys.AUDIT_HMAC_KEY
+
+
+def audit_log(provider, path=None):
+    return SecretsAwareMixin().create_audit_log(provider, path)
+
+
+class TestRotationOfTheAuditKey:
+
+    def test_old_entries_stay_valid(self, tmp_path):
+        path, keys = tmp_path / "audit.jsonl", RotatingSecretsProvider()
+        keys.add_version(KEY, "old")
+        audit_log(keys, path).append("X", "a", "r", {})
+        keys.add_version(KEY, "new")
+        keys.deactivate_version(KEY, 1)
+
+        log = audit_log(keys, path)
+        log.append("X", "a", "r", {})
+        assert [e.key_version for e in log.all_entries()] == [1, 2]
+        assert log.verify_chain().is_valid
+
+    def test_a_replaced_key_signs_nothing_more(self, tmp_path):
+        path = tmp_path / "audit.jsonl"
+        ImmutableAuditLog({1: "old", 2: "new"}, path).append("X", "a", "r", {})
+        ImmutableAuditLog({1: "old"}, path).append("FORGED", "thief", "r", {})
+        result = ImmutableAuditLog({1: "old", 2: "new"}, path).verify_chain()
+        assert [v.violation_type for v in result.violations] == ["RETIRED_KEY"]
+
+    def test_claiming_another_key_does_not_work(self):
+        log = ImmutableAuditLog({1: "old", 2: "new"})
+        log.append("X", "a", "r", {})
+        for version in (1, 9):
+            log._entries[0] = dataclasses.replace(log._entries[0], key_version=version)
+            assert not log.verify_chain().is_valid
+
+    def test_the_newest_key_must_be_active(self):
+        keys = RotatingSecretsProvider()
+        keys.add_version(KEY, "old")
+        keys.add_version(KEY, "new")
+        keys.deactivate_version(KEY, 2)
+        with pytest.raises(SecretAccessError):
+            audit_log(keys)
+
+    def test_rotation_with_files(self, tmp_path):
+        (tmp_path / KEY).write_text("old\n")
+        assert FileSecretsProvider(tmp_path).get_versions(KEY) == {1: "old"}
+        (tmp_path / f"{KEY}.v2").write_text("new\n")
+        assert FileSecretsProvider(tmp_path).get_versions(KEY) == {1: "old", 2: "new"}
+
+    def test_retiring_an_unknown_version_is_an_error(self):
+        with pytest.raises(SecretNotFoundError):
+            RotatingSecretsProvider().deactivate_version(KEY, 42)
+
+
+class TestNothingLeaks:
+
+    def test_printing_a_version_hides_its_value(self):
+        keys = RotatingSecretsProvider()
+        keys.add_version(KEY, "7f3a9c")
+        assert "7f3a9c" not in repr(keys._secrets)
+
+
+class TestEmptyAndAmbiguous:
+
+    @pytest.mark.parametrize("value", ["", "  \n"])
+    def test_an_empty_variable_is_a_missing_secret(self, monkeypatch, value):
+        monkeypatch.setenv("BANKCORE_AUDIT_HMAC_KEY", value)
+        assert not EnvSecretsProvider().exists(KEY)
+        with pytest.raises(SecretNotFoundError):
+            EnvSecretsProvider().get(KEY)
+
+    def test_empty_values_cannot_be_stored(self):
+        with pytest.raises(ValueError):
+            InMemorySecretsProvider({KEY: ""})
+        keys = RotatingSecretsProvider()
+        with pytest.raises(ValueError):
+            keys.add_version(KEY, " ")
+        assert not keys.exists(KEY)
+
+    def test_two_names_for_one_variable(self, monkeypatch):
+        monkeypatch.setenv("A_B_C", "x")
+        provider = EnvSecretsProvider()
+        assert provider.get("a.b_c") == "x"
+        with pytest.raises(SecretAccessError):
+            provider.get("a_b.c")
+
+    def test_access_log_is_bounded_but_counts_everything(self):
+        provider = InMemorySecretsProvider({"k": "v"})
+        for _ in range(1500):
+            provider.get("k")
+        assert len(provider.access_log) == 1000
+        assert provider.access_count("k") == 1500
+
+
+class TestFiles:
+
+    def test_reads_without_the_final_line_break(self, tmp_path):
+        (tmp_path / KEY).write_text("7f3a9c\n")
+        provider = FileSecretsProvider(tmp_path)
+        assert provider.get(KEY) == "7f3a9c"
+        assert provider.exists(KEY)
+
+    def test_missing_and_empty_are_different(self, tmp_path):
+        provider = FileSecretsProvider(tmp_path)
+        with pytest.raises(SecretNotFoundError):
+            provider.get(KEY)
+        (tmp_path / KEY).write_text("\n")
+        with pytest.raises(SecretAccessError):
+            provider.get(KEY)
+
+    @pytest.mark.parametrize("name", ["../passwd", "/etc/passwd", "..", ""])
+    def test_stays_in_its_directory(self, tmp_path, name):
+        with pytest.raises(SecretAccessError):
+            FileSecretsProvider(tmp_path).get(name)
+
+    def test_file_first_then_environment(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("BANKCORE_AUDIT_HMAC_KEY", "from-env")
+        provider = FirstFoundSecretsProvider(FileSecretsProvider(tmp_path), EnvSecretsProvider())
+        assert provider.get(KEY) == "from-env"
+        (tmp_path / KEY).write_text("from-file")
+        assert provider.get(KEY) == "from-file"
+        (tmp_path / KEY).write_text("")
+        with pytest.raises(SecretAccessError):
+            provider.get(KEY)
+        with pytest.raises(SecretNotFoundError):
+            provider.get("bankcore.unknown")

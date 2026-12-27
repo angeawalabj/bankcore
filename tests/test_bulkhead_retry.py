@@ -495,3 +495,145 @@ class TestBulkheadRetryIntegration:
         stats = client.retry_stats()
         assert stats["total_calls"] >= 3
         assert client.bulkhead.stats.accepted_calls >= 3
+
+
+# ---------------------------------------------------------------------------
+# What a real network does
+# ---------------------------------------------------------------------------
+
+from bankcore.infrastructure.resilience.circuit_breaker import CircuitBreakerClient
+from bankcore.services.shared.service_client import ServiceClient
+
+
+class Script:
+    """A service that plays its answers one by one, then repeats the last."""
+
+    def __init__(self, *answers):
+        self.answers = list(answers)
+        self.calls   = 0
+
+    def __call__(self, request):
+        answer = self.answers[min(self.calls, len(self.answers) - 1)]
+        self.calls += 1
+        if isinstance(answer, Exception):
+            raise answer
+        return ServiceResponse(answer, {"error": "x"} if answer >= 400 else {})
+
+
+def insisting(script, **options):
+    return BulkheadRetryClient(ServiceClient("svc", script), base_delay=0.001, **options)
+
+
+NUMBERED = {"amount": -5, "operation_id": "OP-1"}
+
+
+class TestWhatIsRetried:
+
+    def test_a_503_answer_is_retried(self):
+        script = Script(503, 503, 200)
+        client = insisting(script)
+        assert client.get("/a").status_code == 200
+        assert client.retry_stats() == {"total_calls": 1, "retried": 1, "avg_attempts": 3}
+
+    def test_a_refusal_is_not(self):
+        script = Script(422)
+        assert insisting(script).get("/a").status_code == 422
+        assert script.calls == 1
+
+    def test_lost_answer_does_not_open_a_second_account(self, account_svc):
+        def lost(request):
+            account_svc.handle(request)
+            raise TimeoutError
+
+        response = insisting(lost).post("/accounts", {"owner_name": "Alice", "initial_deposit": 500})
+        accounts = account_svc.handle(ServiceRequest("GET", "/accounts")).body["accounts"]
+        assert response.status_code == 503
+        assert len(accounts) == 1
+
+    def test_a_numbered_operation_is_repeated(self):
+        script = Script(TimeoutError(), 200)
+        assert insisting(script).post("/m", NUMBERED).status_code == 200
+        assert script.calls == 2
+
+    def test_our_own_defects_are_shown_at_once(self):
+        script = Script(TypeError("bug"))
+        with pytest.raises(TypeError):
+            insisting(script).get("/a")
+        assert script.calls == 1
+
+    def test_explicit_choice_wins(self):
+        policy = RetryPolicy(max_retries=2, base_delay=0, retryable=(ValueError,))
+        assert policy.execute(lambda: int("x")).attempt_count == 3
+
+
+class TestWithTheOtherProtections:
+
+    def test_does_not_insist_on_an_open_circuit(self):
+        script  = Script(503)
+        breaker = CircuitBreakerClient(ServiceClient("svc", script), failure_threshold=1)
+        client  = BulkheadRetryClient(breaker, base_delay=0.001)
+        client.get("/a")
+        response = client.get("/a")
+        assert response.body["code"] == "CIRCUIT_OPEN"
+        assert script.calls == 1
+
+    def test_doubt_survives_the_circuit_opening(self):
+        """The first attempt may have succeeded: "never sent" would be a lie."""
+        breaker  = CircuitBreakerClient(ServiceClient("svc", Script(503)), failure_threshold=1)
+        response = BulkheadRetryClient(breaker, base_delay=0.001).post("/m", NUMBERED)
+        assert response.status_code == 503
+        assert response.body.get("code") != "CIRCUIT_OPEN"
+
+    def test_only_one_floor_insists(self):
+        script = Script(OSError("down"))
+        TransactionMicroservice(insisting(script)).handle(
+            ServiceRequest("POST", "/withdrawals", {"account_id": "A", "amount": 5}))
+        assert script.calls == 8   # 4 for the movement, 4 to undo it — it was 24
+
+    def test_waiting_does_not_hold_a_place(self):
+        failed, seen = threading.Event(), []
+
+        def service(request):
+            if request.path == "/slow" and not failed.is_set():
+                failed.set()
+                return ServiceResponse(503, {})
+            return ServiceResponse(200, {})
+
+        client = BulkheadRetryClient(ServiceClient("svc", service), max_concurrent=1,
+                                     base_delay=0.4, jitter_factor=0)
+        waiting = threading.Thread(target=lambda: seen.append(client.get("/slow").status_code))
+        waiting.start()
+        failed.wait(2)
+        time.sleep(0.1)
+        assert client.get("/other").status_code == 200
+        waiting.join()
+        assert seen == [200]
+
+
+class TestSettings:
+
+    def test_jitter_spreads_clients_over_the_whole_wait(self):
+        policy = RetryPolicy(base_delay=0.1)
+        waits  = [policy._draw_wait(2) for _ in range(1000)]
+        assert min(waits) < 0.05 and 0.35 < max(waits) <= 0.4
+
+    @pytest.mark.parametrize("wrong", [
+        {"max_retries": -1}, {"base_delay": -1}, {"max_delay": -1},
+        {"base_delay": float("nan")}, {"jitter_factor": 2},
+    ])
+    def test_absurd_policies_are_refused(self, wrong):
+        with pytest.raises(ValueError):
+            RetryPolicy(**wrong)
+
+    def test_a_bulkhead_without_places_is_refused(self):
+        with pytest.raises(ValueError):
+            Bulkhead("svc", 0)
+
+    def test_context_manager_is_counted_too(self):
+        bulkhead = Bulkhead("svc", 1)
+        with bulkhead:
+            with pytest.raises(BulkheadFullError):
+                bulkhead.call(lambda: None)
+        stats = bulkhead.stats
+        assert (stats.total_calls, stats.accepted_calls, stats.rejected_calls) == (2, 1, 1)
+        assert stats.current == 0

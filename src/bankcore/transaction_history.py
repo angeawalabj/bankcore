@@ -16,7 +16,8 @@ so all existing code continues to work without modification.
 from dataclasses import dataclass, field
 from datetime import date
 from typing import Optional
-import uuid
+
+from bankcore.domain.identifiers import new_id
 
 
 @dataclass(frozen=True)
@@ -62,6 +63,13 @@ class TransactionHistory:
     def __init__(self) -> None:
         self._records: list[TransactionRecord] = []
 
+    @classmethod
+    def from_records(cls, records: list[TransactionRecord]) -> "TransactionHistory":
+        """Rebuild a history from records already stored, oldest first."""
+        history = cls()
+        history._records = list(records)
+        return history
+
     def record(
         self,
         amount: float,
@@ -73,7 +81,7 @@ class TransactionHistory:
         Called by Account after every successful deposit or withdrawal.
         """
         entry = TransactionRecord(
-            transaction_id=str(uuid.uuid4())[:8].upper(),
+            transaction_id=new_id(),
             amount=amount,
             description=description,
             date=date.today(),

@@ -101,11 +101,16 @@ class AccountTypeRegistry:
             name    : unique identifier (e.g. "youth", "premium")
             creator : callable(owner_name, initial_deposit) → Account
             profile : ConfigProfile with limits/fees. Defaults to standard current profile.
+
+        Raises ValueError if the name is empty or already registered: replacing
+        a type silently would change the rules of every new account.
         """
         if not name or not name.strip():
             raise ValueError("Account type name cannot be empty.")
 
         with cls._lock:
+            if name in cls._creators:
+                raise ValueError(f"Account type '{name}' is already registered.")
             cls._creators[name] = creator
             cls._profiles[name] = profile or ConfigProfile(account_type=name)
 

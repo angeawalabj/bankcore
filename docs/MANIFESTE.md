@@ -32,7 +32,7 @@ Non pas parce que les développeurs sont mauvais. Mais parce que :
 
 BankCore en est la preuve directe.
 
-Au Jour 1, `ConfigManager` était 80 lignes. Simple, lisible, suffisant.
+Au Jour 1, `ConfigManager` tenait en 150 lignes, commentaires compris. Simple, lisible, suffisant.
 Si on avait essayé d'y intégrer dès le départ les microservices, le CQRS,
 les sagas et l'audit log cryptographique, le projet n'aurait jamais démarré.
 
@@ -68,15 +68,18 @@ reste maintenable quand la complexité arrive — et elle arrive toujours.**
 
 Concrètement, l'architecte :
 
-**Définit les règles avant d'en avoir besoin.**
-Au Jour 6 de BankCore, le SRP (Single Responsibility Principle) a été introduit.
-Pas parce qu'il y avait un problème urgent. Mais parce que sans cette règle,
-le code du Jour 15 aurait été ingérable.
+**Pose une règle quand le problème se montre.**
+Au Jour 6 de BankCore, on retire les centimes d'un relevé, et la comptabilité
+ne tombe plus juste. C'est là, et pas avant, que le SRP (Single Responsibility
+Principle) entre en scène. Une règle dont personne n'a vu l'utilité est vite
+contournée. Une règle née d'un incident, chacun sait pourquoi elle existe.
 
-**Anticipe les points de rupture.**
-Au Jour 7, un registre (`AccountTypeRegistry`) a remplacé un `if/elif` hardcodé.
-À ce moment, il n'y avait que 3 types de comptes. Ce n'était pas nécessaire
-pour les 3 types. C'était nécessaire pour le 4ème type qui arriverait forcément.
+**Distingue ce qui se répète de ce qu'il imagine.**
+Une nouvelle sorte de compte, un nouveau tarif : ces demandes reviennent sans
+cesse dans une banque. Au Jour 7, elles reçoivent donc chacune un registre,
+comme `AccountTypeRegistry`. Pour le reste, on attend la
+troisième demande. Prévoir trop tôt coûte aussi cher que prévoir trop tard :
+on entretient pendant des années une souplesse dont personne ne se sert.
 
 **Documente les décisions, pas juste le code.**
 Le code dit *quoi*. Les ADR disent *pourquoi*.
@@ -126,7 +129,7 @@ Un projet logiciel de niveau professionnel n'est pas un sprint.
 C'est un marathon avec des checkpoints.
 
 **Au démarrage :**
-- Définir les règles les plus importantes (pas toutes — juste les plus importantes)
+- Choisir très peu de règles : celles dont l'absence ferait mal dès maintenant
 - Établir les contraintes non-négociables (sécurité, auditabilité, performance)
 - Choisir l'architecture initiale en sachant qu'elle évoluera
 - Mettre en place les outils de vérification (tests, CI) avant la première feature
@@ -154,14 +157,17 @@ C'est une nécessité.**
 ## La conclusion que BankCore rend visible
 
 ```
-30 jours · 64 fichiers source · 28 fichiers de tests
-1 050 tests · 23 602 lignes · 0 réécriture complète
+30 jours · 69 fichiers source · 34 fichiers de tests
+Plus de 1 400 tests · 0 réécriture complète
 ```
 
 Ce résultat n'est pas dû à la brillance du code du Jour 1.
 Il est dû à une règle simple appliquée tous les jours :
 
 > *"Les tests des jours précédents ne cassent jamais."*
+
+Les rares exceptions sont des tests qui protégeaient un défaut, ou un usage retiré exprès.
+L'[ADR-002](adr/ADR-002-backward-compatibility.md) les explique.
 
 Cette règle a forcé chaque changement à être rétrocompatible.
 Cette contrainte a forcé l'utilisation de patterns d'extension plutôt que de modification.
@@ -176,5 +182,4 @@ pas juste les patterns, mais la discipline de les appliquer dans le temps.
 
 ---
 
-*BankCore — 30 jours de discipline architecturale*  
-*Commencé le 1er février 2026 · Terminé le 6 mars 2026*
+*BankCore — 30 jours de discipline architecturale*

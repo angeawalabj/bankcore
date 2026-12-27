@@ -9,6 +9,7 @@ It delegates event construction to EventBuilder.
 from bankcore.account import Account
 from bankcore.alert_system import AlertSystem
 from bankcore.config_manager import ConfigManager
+from bankcore.domain.amounts import is_positive_amount
 from bankcore.event_builder import EventBuilder
 from bankcore.transaction_processor import TransactionProcessor
 
@@ -33,13 +34,13 @@ class TransactionService(TransactionProcessor):
         self._builder      = event_builder or EventBuilder()
 
     def deposit(self, account: Account, amount: float) -> dict:
-        if amount <= 0:
+        if not is_positive_amount(amount):
             return {"success": False, "reason": "Amount must be positive."}
 
         success = account.deposit(amount, description="Deposit via TransactionService")
 
         if success:
-            self._alert_system.publish(EventBuilder.deposit_event(account, amount))
+            self._alert_system.publish(self._builder.deposit_event(account, amount))
 
         return {
             "success":      success,
@@ -49,13 +50,13 @@ class TransactionService(TransactionProcessor):
         }
 
     def withdraw(self, account: Account, amount: float) -> dict:
-        if amount <= 0:
+        if not is_positive_amount(amount):
             return {"success": False, "reason": "Amount must be positive."}
 
         success = account.withdraw(amount, description="Withdrawal via TransactionService")
 
         if success:
-            self._alert_system.publish(EventBuilder.withdrawal_event(account, amount))
+            self._alert_system.publish(self._builder.withdrawal_event(account, amount))
 
         return {
             "success":      success,
@@ -68,7 +69,7 @@ class TransactionService(TransactionProcessor):
     def transfer(self, from_account: Account, to_account: Account, amount: float) -> dict:
         max_amount = self._config.get("limits.max_transfer_amount", 50_000.0)
 
-        if amount <= 0:
+        if not is_positive_amount(amount):
             return {"success": False, "reason": "Amount must be positive."}
         if amount > max_amount:
             return {"success": False,
@@ -94,7 +95,7 @@ class TransactionService(TransactionProcessor):
             return {"success": False, "reason": "Deposit failed — withdrawal reversed."}
 
         self._alert_system.publish(
-            EventBuilder.transfer_event(from_account, to_account, amount)
+            self._builder.transfer_event(from_account, to_account, amount)
         )
 
         return {

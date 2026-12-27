@@ -1,5 +1,3 @@
-version: '3.9'
-
 # BankCore — Docker Compose
 # Runs AccountService + TransactionService, the two real application
 # containers. Redis and RabbitMQ are also started below, but only as a
@@ -9,10 +7,10 @@ version: '3.9'
 # (InMemoryCache, MessageBus) — see docs/jour-17 and docs/jour-18.
 #
 # Usage:
-#   docker-compose up --build           # start all services
-#   docker-compose up account-service   # start one service
-#   docker-compose down -v              # stop and remove volumes
-#   docker-compose logs -f              # follow all logs
+#   docker compose up --build           # start all services
+#   docker compose up account-service   # start one service
+#   docker compose down -v              # stop and remove volumes
+#   docker compose logs -f              # follow all logs
 #
 # After startup:
 #   AccountService:     http://localhost:8001/health
@@ -28,8 +26,6 @@ networks:
 volumes:
   account-data:
     name: bankcore-account-data
-  transaction-data:
-    name: bankcore-transaction-data
   redis-data:
     name: bankcore-redis-data
 
@@ -87,8 +83,6 @@ services:
       SERVICE_HOST: "0.0.0.0"
       ACCOUNT_SERVICE_URL: "http://account-service:8001"
       BANKCORE_MAX_TRANSFER: "50000"
-    volumes:
-      - transaction-data:/app/data
     networks:
       - bankcore
     depends_on:
@@ -144,12 +138,22 @@ services:
   rabbitmq:
     image: rabbitmq:3-management-alpine
     container_name: bankcore-rabbitmq
+    # No password, no broker. The other services do not need one to start.
+    entrypoint:
+      - sh
+      - -c
+      - |
+        if [ -z "$$RABBITMQ_DEFAULT_PASS" ]; then
+          echo "RABBITMQ_PASSWORD is missing: copy .env.example to .env and fill it in" >&2
+          exit 1
+        fi
+        exec docker-entrypoint.sh rabbitmq-server
     ports:
-      - "5672:5672"    # AMQP protocol
-      - "15672:15672"  # Management UI
+      - "127.0.0.1:5672:5672"    # AMQP protocol
+      - "127.0.0.1:15672:15672"  # Management UI
     environment:
       RABBITMQ_DEFAULT_USER: bankcore
-      RABBITMQ_DEFAULT_PASS: bankcore_secret
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-}   # see .env.example
       RABBITMQ_DEFAULT_VHOST: bankcore
     networks:
       - bankcore

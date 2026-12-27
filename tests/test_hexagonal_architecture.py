@@ -210,10 +210,17 @@ class TestBankAPIHandler:
 
     def test_list_accounts_returns_200(self, api):
         api.create_account({"owner_name": "Alice", "account_type": "current"})
-        api.create_account({"owner_name": "Bob",   "account_type": "savings"})
+        api.create_account({"owner_name": "Bob",   "account_type": "savings",
+                            "initial_deposit": 50.0})
         response = api.list_accounts()
         assert response.status_code == 200
         assert response.body["count"] == 2
+
+    def test_savings_below_minimum_returns_422(self, api):
+        response = api.create_account({
+            "owner_name": "Bob", "account_type": "savings", "initial_deposit": 10.0
+        })
+        assert response.status_code == 422
 
     def test_deposit_returns_200(self, api):
         r = api.create_account({"owner_name": "Alice", "account_type": "current"})
@@ -250,7 +257,7 @@ class TestBankAPIHandler:
             "owner_name": "Alice", "account_type": "current", "initial_deposit": 1_000.0
         })
         r2 = api.create_account({
-            "owner_name": "Bob", "account_type": "savings", "initial_deposit": 0.0
+            "owner_name": "Bob", "account_type": "savings", "initial_deposit": 50.0
         })
         response = api.transfer({
             "from_account_id": r1.body["account_id"],

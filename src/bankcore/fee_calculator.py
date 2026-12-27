@@ -13,7 +13,6 @@ Swapping the fee structure = one call to set_strategy().
 No other code changes.
 """
 
-from bankcore.config_manager import ConfigManager
 from bankcore.events import BankEvent, EventType
 from bankcore.fee_strategy import (
     FeeResult, FeeStrategy, StandardFeeStrategy,
@@ -34,9 +33,11 @@ class FeeCalculator:
         print(result.net)    # 999.00 EUR
     """
 
-    def __init__(self, strategy: FeeStrategy | None = None) -> None:
+    def __init__(self, strategy: FeeStrategy | None = None, alert_system=None) -> None:
         self._strategy: FeeStrategy = strategy or StandardFeeStrategy()
-        self._config   = ConfigManager.get_instance()
+        # DIP (Day 10): without an injected system, the global one is resolved
+        # at publish time, as before.
+        self._alert_system = alert_system
 
     @property
     def strategy(self) -> FeeStrategy:
@@ -75,7 +76,8 @@ class FeeCalculator:
         )
 
         # Notify analytics / audit (Day 03 Observer)
-        AlertSystem.get_instance().publish(BankEvent(
+        alerts = self._alert_system or AlertSystem.get_instance()
+        alerts.publish(BankEvent(
             event_type=EventType.FEE_APPLIED,
             account_id=account.account_id,
             amount=fee,

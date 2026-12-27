@@ -24,11 +24,12 @@ Clean Architecture rule:
 """
 
 from __future__ import annotations
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 from datetime import datetime
 
-from bankcore.infrastructure.monitoring.tracer import Tracer
+from bankcore.infrastructure.monitoring.tracer import Tracer, outgoing_headers
 
 
 @dataclass
@@ -57,6 +58,13 @@ class ServiceResponse:
         return f"ServiceResponse({self.status_code}, {list(self.body.keys())})"
 
 
+# Our own protections answered in place of the service: nothing was sent
+NEVER_SENT = {"CIRCUIT_OPEN", "BULKHEAD_FULL"}
+
+# Set on a response by a client that already insisted (Day 25)
+ATTEMPTS_HEADER = "X-Attempts"
+
+
 # Type for a request handler function
 RequestHandler = Callable[[ServiceRequest], ServiceResponse]
 
@@ -72,14 +80,14 @@ class ServiceClient:
         client = ServiceClient("account-service", handler=account_service.handle)
         response = client.get("/accounts/ACC-001")
         response = client.post("/accounts", {"owner_name": "Alice", ...})
-        response = client.patch("/accounts/ACC-001/balance", {"balance": 900.0})
+        response = client.delete("/accounts/ACC-001")
     """
 
     def __init__(self, service_name: str, handler: RequestHandler) -> None:
         self._name    = service_name
         self._handler = handler
         self._call_count = 0
-        self._call_log: list[dict] = []
+        self._call_log = deque(maxlen=1000)   # the most recent calls
         self._tracer  = Tracer(service_name)
 
     def get(self, path: str, params: dict = None) -> ServiceResponse:
@@ -109,6 +117,8 @@ class ServiceClient:
             span.set_tag("service", self._name)
             span.set_tag("http.method", method)
             span.set_tag("http.path", path)
+
+            req.headers.update(outgoing_headers())   # same story, next chapter
 
             start = time.perf_counter()
             resp  = self._handler(req)

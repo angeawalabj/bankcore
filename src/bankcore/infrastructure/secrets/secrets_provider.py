@@ -7,7 +7,9 @@ Problem: API keys, HMAC secrets, DB passwords in config files or env vars
 are visible in logs, process lists, and container images.
 
 Solution: SecretsProvider Protocol — a typed abstraction for secret access.
-  - EnvSecretsProvider: reads from environment variables (production-safe)
+  - EnvSecretsProvider: reads from environment variables
+  - FileSecretsProvider: reads files, e.g. those Docker mounts in /run/secrets
+  - FirstFoundSecretsProvider: asks several providers in turn
   - InMemorySecretsProvider: in-memory store for tests (zero env dependency)
   - RotatingSecretsProvider: supports secret rotation with versioning
 
@@ -24,14 +26,17 @@ Security principles:
   - Secrets are fetched lazily (not loaded at startup)
   - get() raises SecretNotFoundError rather than returning None
     (callers must handle missing secrets explicitly)
+  - An empty value is not a secret
 """
 
 from __future__ import annotations
 import os
 from abc import ABC, abstractmethod
+from collections import Counter, deque
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Optional
+from pathlib import Path
+from typing import Optional, Union
 
 
 # ---------------------------------------------------------------------------
@@ -51,7 +56,13 @@ class SecretNotFoundError(Exception):
 
 
 class SecretAccessError(Exception):
-    """Raised when a secret exists but cannot be retrieved (permissions, etc.)."""
+    """Raised when a secret exists but cannot be used (empty, unreadable, ambiguous)."""
+
+
+def _not_empty(key: str, value: str) -> str:
+    if not value or not value.strip():
+        raise ValueError(f"Secret '{key}' cannot be empty.")
+    return value
 
 
 # ---------------------------------------------------------------------------
@@ -75,11 +86,28 @@ class SecretsProvider(ABC):
         """Return True if the secret exists (without revealing its value)."""
 
     def get_or_default(self, key: str, default: str) -> str:
-        """Return the secret value, or default if not found."""
+        """
+        Return the secret value, or default if not found.
+
+        Never for a key or a password: a default written in the code is public.
+        """
         try:
             return self.get(key)
         except SecretNotFoundError:
             return default
+
+    def get_versions(self, key: str) -> dict[int, str]:
+        """
+        Every known version, {number: value}; the highest number signs.
+
+        By default the key itself is version 1, and the next ones are stored
+        beside it as "<key>.v2", "<key>.v3"...
+        """
+        versions = {1: self.get(key)}
+        while self.exists(f"{key}.v{len(versions) + 1}"):
+            number = len(versions) + 1
+            versions[number] = self.get(f"{key}.v{number}")
+        return versions
 
 
 # ---------------------------------------------------------------------------
@@ -116,10 +144,14 @@ class InMemorySecretsProvider(SecretsProvider):
     """
 
     def __init__(self, secrets: dict[str, str] = None) -> None:
-        self._secrets: dict[str, str] = dict(secrets or {})
-        self._access_log: list[dict]  = []
+        self._secrets: dict[str, str] = {}
+        self._access_log = deque(maxlen=1000)   # the most recent ones
+        self._accesses   = Counter()
+        for key, value in (secrets or {}).items():
+            self.set(key, value)
 
     def get(self, key: str) -> str:
+        self._accesses[key] += 1
         self._access_log.append({
             "key":       key,
             "found":     key in self._secrets,
@@ -134,7 +166,7 @@ class InMemorySecretsProvider(SecretsProvider):
 
     def set(self, key: str, value: str) -> None:
         """Test utility — add or update a secret."""
-        self._secrets[key] = value
+        self._secrets[key] = _not_empty(key, value)
 
     def delete(self, key: str) -> None:
         """Test utility — remove a secret."""
@@ -146,7 +178,7 @@ class InMemorySecretsProvider(SecretsProvider):
         return list(self._access_log)
 
     def access_count(self, key: str) -> int:
-        return sum(1 for e in self._access_log if e["key"] == key)
+        return self._accesses[key]
 
 
 # ---------------------------------------------------------------------------
@@ -165,12 +197,14 @@ class EnvSecretsProvider(SecretsProvider):
         provider = EnvSecretsProvider()
         key = provider.get(SecretKeys.AUDIT_HMAC_KEY)
 
-    Docker/Kubernetes: inject via secret volumes or sealed secrets.
+    Docker/Kubernetes: prefer FileSecretsProvider, since "docker inspect"
+    shows environment variables.
     Never put actual secret values in Dockerfiles or compose files.
     """
 
     def __init__(self, prefix: str = "") -> None:
         self._prefix = prefix.upper()
+        self._owners: dict[str, str] = {}   # variable → the key that reads it
 
     def _env_key(self, key: str) -> str:
         """Convert secret key to environment variable name."""
@@ -179,19 +213,89 @@ class EnvSecretsProvider(SecretsProvider):
             return f"{self._prefix}_{normalized}"
         return normalized
 
-    def get(self, key: str) -> str:
+    def _read(self, key: str) -> str:
         env_key = self._env_key(key)
-        value   = os.environ.get(env_key)
-        if value is None:
-            raise SecretNotFoundError(key, f"EnvSecretsProvider(env={env_key})")
+        owner   = self._owners.setdefault(env_key, key)
+        if owner != key:   # "a.b_c" and "a_b.c" both become A_B_C
+            raise SecretAccessError(
+                f"Secrets '{owner}' and '{key}' share the variable {env_key}: rename one."
+            )
+        return os.environ.get(env_key, "").strip()
+
+    def get(self, key: str) -> str:
+        value = self._read(key)
+        if not value:   # absent or empty: the same oversight
+            raise SecretNotFoundError(key, f"EnvSecretsProvider(env={self._env_key(key)})")
         return value
 
     def exists(self, key: str) -> bool:
-        return os.environ.get(self._env_key(key)) is not None
+        return bool(self._read(key))
 
     def env_key_for(self, key: str) -> str:
         """Return the environment variable name for a given secret key."""
         return self._env_key(key)
+
+
+# ---------------------------------------------------------------------------
+# FileSecretsProvider — one file per secret
+# ---------------------------------------------------------------------------
+
+class FileSecretsProvider(SecretsProvider):
+    """
+    Reads each secret from a file bearing its name.
+
+    Docker mounts secrets this way: /run/secrets/bankcore.audit.hmac_key
+    """
+
+    def __init__(self, directory: Union[str, Path] = "/run/secrets") -> None:
+        self._directory = Path(directory)
+
+    def _path(self, key: str) -> Path:
+        if not key or "/" in key or "\\" in key or key.startswith("."):
+            raise SecretAccessError(f"'{key}' is not a valid secret name.")
+        return self._directory / key
+
+    def get(self, key: str) -> str:
+        path = self._path(key)
+        try:
+            value = path.read_text(encoding="utf-8").strip()   # editors add a line break
+        except FileNotFoundError:
+            raise SecretNotFoundError(key, f"FileSecretsProvider({self._directory})") from None
+        except (OSError, UnicodeDecodeError) as error:
+            raise SecretAccessError(
+                f"Secret '{key}' cannot be read: {type(error).__name__}.") from None
+        if not value:   # someone meant to put a secret here
+            raise SecretAccessError(f"The file of secret '{key}' is empty.")
+        return value
+
+    def exists(self, key: str) -> bool:
+        return self._path(key).exists()
+
+
+class FirstFoundSecretsProvider(SecretsProvider):
+    """
+    Asks each provider in turn: files first, then the environment, for example.
+
+    Only an absent secret moves on to the next one. An empty or unreadable
+    file is an error: looking elsewhere would hide it.
+    """
+
+    def __init__(self, *providers: SecretsProvider) -> None:
+        if not providers:
+            raise ValueError("At least one provider is needed.")
+        self._providers = providers
+
+    def get(self, key: str) -> str:
+        for provider in self._providers:
+            try:
+                return provider.get(key)
+            except SecretNotFoundError:
+                continue
+        raise SecretNotFoundError(
+            key, ", ".join(type(p).__name__ for p in self._providers))
+
+    def exists(self, key: str) -> bool:
+        return any(provider.exists(key) for provider in self._providers)
 
 
 # ---------------------------------------------------------------------------
@@ -202,7 +306,7 @@ class EnvSecretsProvider(SecretsProvider):
 class SecretVersion:
     """A versioned secret value."""
     version:    int
-    value:      str
+    value:      str = field(repr=False)   # printing a version must not reveal it
     created_at: str = field(default_factory=lambda: datetime.now().isoformat())
     is_active:  bool = True
 
@@ -226,6 +330,7 @@ class RotatingSecretsProvider(SecretsProvider):
 
     def add_version(self, key: str, value: str) -> int:
         """Add a new version of a secret. Returns the new version number."""
+        _not_empty(key, value)
         versions = self._secrets.setdefault(key, [])
         version  = len(versions) + 1
         versions.append(SecretVersion(version=version, value=value))
@@ -257,6 +362,17 @@ class RotatingSecretsProvider(SecretsProvider):
             if v.version == version:
                 v.is_active = False
                 return
+        raise SecretNotFoundError(f"{key}@v{version}", "RotatingSecretsProvider")
+
+    def get_versions(self, key: str) -> dict[int, str]:
+        """
+        All versions, retired ones included: they still verify old signatures.
+        The newest must be active, since it is the one that signs.
+        """
+        if self.current_version_number(key) != len(self._secrets[key]):
+            raise SecretAccessError(
+                f"The newest version of '{key}' is retired: add another one.")
+        return {v.version: v.value for v in self._secrets[key]}
 
     def current_version_number(self, key: str) -> int:
         """Return the current (latest active) version number."""
@@ -289,9 +405,7 @@ class SecretsAwareMixin:
     Usage:
         class AuditLogFactory(SecretsAwareMixin):
             def create(self, provider: SecretsProvider):
-                key = self.get_secret(provider, SecretKeys.AUDIT_HMAC_KEY,
-                                      default="dev-default-key")
-                return ImmutableAuditLog(secret_key=key)
+                return self.create_audit_log(provider, path="audit.jsonl")
     """
 
     def get_secret(
@@ -304,11 +418,12 @@ class SecretsAwareMixin:
             return provider.get_or_default(key, default)
         return provider.get(key)
 
-    def create_audit_log(self, provider: SecretsProvider):
-        """Factory: create an ImmutableAuditLog with HMAC key from SecretsProvider."""
+    def create_audit_log(self, provider: SecretsProvider, path=None):
+        """
+        Factory: create an ImmutableAuditLog with HMAC keys from SecretsProvider.
+
+        No key, no log: SecretNotFoundError. All versions are handed over, so
+        that a rotation does not make older entries look forged.
+        """
         from bankcore.infrastructure.audit.audit_log import ImmutableAuditLog
-        hmac_key = provider.get_or_default(
-            SecretKeys.AUDIT_HMAC_KEY,
-            default="bankcore-default-dev-key-not-for-production",
-        )
-        return ImmutableAuditLog(secret_key=hmac_key)
+        return ImmutableAuditLog(provider.get_versions(SecretKeys.AUDIT_HMAC_KEY), path)

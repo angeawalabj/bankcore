@@ -248,7 +248,7 @@ class TestRateLimitDecorator:
 
 class TestFeeDecorator:
 
-    def test_deducts_fee_from_source_before_transfer(self, alice, bob):
+    def test_deducts_fee_from_source(self, alice, bob):
         service = TransactionService()
         calculator = FeeCalculator(StandardFeeStrategy())
         dec = FeeDecorator(service, calculator)
@@ -291,6 +291,35 @@ class TestFeeDecorator:
         # The rejection message comes from either FeeDecorator (can't cover fee)
         # or TransactionService (can't cover transfer after fee deducted)
         assert result2.get("reason") is not None
+
+    def test_refused_transfer_is_not_charged(self, bob):
+        """The balance covers the transfer but not the fee: no money moves."""
+        client = AccountFactory.create("current", "Client", 1_000.0)
+        published = []
+        observer = MagicMock()
+        observer.on_event.side_effect = published.append
+        AlertSystem.get_instance().subscribe("*", observer)
+
+        result = FeeDecorator(TransactionService()).transfer(client, bob, 1_000.0)
+
+        assert result["success"] is False
+        assert client.balance == 1_000.0
+        assert bob.balance == 2_000.0
+        assert published == []
+
+    def test_transfer_refused_by_account_rules_is_not_charged(self, bob):
+        """Refusals decided further down the pipeline must not cost anything."""
+        client = AccountFactory.create("current", "Client", 40_000.0)
+
+        # Within the global limit, but above the current account's own limit
+        result = FeeDecorator(TransactionService()).transfer(client, bob, 20_000.0)
+
+        assert result["success"] is False
+        assert client.balance == 40_000.0
+
+    def test_reported_balance_includes_fee(self, alice, bob):
+        result = FeeDecorator(TransactionService()).transfer(alice, bob, 1_000.0)
+        assert result["from_balance_after"] == alice.balance == 8_999.0
 
     def test_does_not_apply_fee_to_deposits(self, mock_processor, alice):
         calculator = FeeCalculator(StandardFeeStrategy())

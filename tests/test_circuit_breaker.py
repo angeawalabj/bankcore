@@ -487,3 +487,137 @@ class TestCircuitBreakerIntegration:
         assert len(call_times) == calls_before   # no new call to AccountService
         assert elapsed < 50   # fail fast: < 50ms (not 5s timeout)
         assert resp.status_code == 503
+
+
+# ---------------------------------------------------------------------------
+# What a real network does to a circuit breaker
+# ---------------------------------------------------------------------------
+
+from bankcore.services.shared.movements import move
+from bankcore.services.shared.service_client import ServiceClient, ServiceResponse
+
+
+def failing():
+    raise RuntimeError("down")
+
+
+def attempt(breaker, action):
+    try:
+        return breaker.call(action)
+    except (RuntimeError, CircuitOpenError) as error:
+        return type(error).__name__
+
+
+class TestFailuresThatAreAnswers:
+
+    @pytest.mark.parametrize("status, calls, state", [
+        (503, 3, CircuitState.OPEN), (422, 20, CircuitState.CLOSED),
+    ])
+    def test_breakdowns_trip_the_circuit_refusals_do_not(self, status, calls, state):
+        base = ServiceClient("svc", lambda request: ServiceResponse(status, {"error": "x"}))
+        client = CircuitBreakerClient(base, failure_threshold=3)
+        for _ in range(20):
+            client.get("/accounts/A")
+        assert (base.call_count, client.circuit.state) == (calls, state)
+
+    def test_each_caller_gets_its_own_fallback(self):
+        client = CircuitBreakerClient(ServiceClient("svc", lambda r: failing()), failure_threshold=1)
+        client.get("/a")
+        client.get("/a").body["code"] = "changed"
+        assert client.get("/a").body["code"] == "CIRCUIT_OPEN"
+
+
+class TestHalfOpenIsCareful:
+
+    def half_open(self, **options):
+        breaker = CircuitBreaker("svc", failure_threshold=1, recovery_timeout=0.05, **options)
+        attempt(breaker, failing)
+        time.sleep(0.06)
+        return breaker
+
+    def test_one_probe_at_a_time(self):
+        breaker, release, sent = self.half_open(), threading.Event(), []
+
+        def probe():
+            sent.append(1)
+            release.wait(5)
+
+        first = threading.Thread(target=lambda: breaker.call(probe))
+        first.start()
+        while not sent:
+            time.sleep(0.001)
+        assert [attempt(breaker, probe) for _ in range(10)] == ["CircuitOpenError"] * 10
+        release.set()
+        first.join()
+        assert attempt(breaker, lambda: "ok") == "ok"   # the place is free again
+        assert breaker.is_closed
+
+    def test_interrupted_probe_frees_its_place(self):
+        breaker = self.half_open()
+
+        def interrupted():
+            raise KeyboardInterrupt
+
+        with pytest.raises(KeyboardInterrupt):
+            breaker.call(interrupted)
+        assert attempt(breaker, lambda: "ok") == "ok"
+
+    @pytest.mark.parametrize("late", ["success", "failure"])
+    def test_late_answer_from_before_the_cut_changes_nothing(self, late):
+        breaker = CircuitBreaker("svc", failure_threshold=1, recovery_timeout=30.0)
+        started, release = threading.Event(), threading.Event()
+
+        def slow():
+            started.set()
+            release.wait(5)
+            if late == "failure":
+                failing()
+
+        old = threading.Thread(target=attempt, args=(breaker, slow))
+        old.start()
+        started.wait(5)
+        attempt(breaker, failing)
+        opened_at = breaker._opened_at
+        release.set()
+        old.join()
+        assert breaker.is_open and breaker._opened_at == opened_at
+
+
+@pytest.mark.parametrize("options", [
+    {"failure_threshold": 0}, {"success_threshold": 0}, {"recovery_timeout": -1},
+])
+def test_absurd_settings_are_refused(options):
+    with pytest.raises(ValueError):
+        CircuitBreaker("svc", **options)
+
+
+def test_state_changes_are_announced():
+    seen = []
+    breaker = CircuitBreaker("svc", failure_threshold=1, on_state_change=seen.append)
+    attempt(breaker, failing)
+    breaker.reset()
+    assert seen == [CircuitState.OPEN, CircuitState.CLOSED]
+
+
+class TestMoneyBehindACircuit:
+
+    @staticmethod
+    def answers(*codes):
+        remaining = iter(codes)
+        def post(path, body):
+            code = next(remaining)
+            return ServiceResponse(200 if code == "OK" else 503, {"code": code})
+        return post
+
+    def test_request_never_sent_is_not_in_doubt(self):
+        def down(request):
+            failing()
+        client = CircuitBreakerClient(ServiceClient("svc", down), failure_threshold=1)
+        client.get("/accounts/A")
+        response = TransactionMicroservice(client).handle(ServiceRequest(
+            "POST", "/withdrawals", {"account_id": "A", "amount": 5.0}))
+        assert response.body["code"] == "CIRCUIT_OPEN"
+
+    def test_earlier_attempt_without_answer_stays_in_doubt(self):
+        assert move(self.answers("TIMEOUT", "CIRCUIT_OPEN"), "A", 5.0, "op").body["code"] == "TIMEOUT"
+        assert move(self.answers("TIMEOUT", "OK"), "A", 5.0, "op").ok
