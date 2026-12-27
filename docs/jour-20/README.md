@@ -278,7 +278,7 @@ Chaque service compte ses demandes, et les donne à l'adresse `/metrics` :
 virer(9000)  # Alice n'a pas cette somme
 
 compteurs = virements.get("/metrics").body["counters"]
-print(compteurs["transfers_total"], compteurs["transfers_refused_total"])  # 1 1
+print(compteurs["transfers_total"], compteurs["transfers_refused_total"])  # 1.0 1.0
 print(compteurs.get("requests_failed_total", 0))                           # 0
 ```
 

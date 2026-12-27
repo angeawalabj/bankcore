@@ -172,7 +172,7 @@ bankcore/
 │   ├── *.py              Comptes, frais, alertes, configuration (jours 1 à 10)
 │   ├── domain/           Objets métier et événements
 │   ├── application/      Cas d'usage, ports, CQRS, saga, RBAC
-│   ├── infrastructure/   SQLite, cache, messages, résilience, audit
+│   ├── infrastructure/   SQLite, cache, messages, résilience, audit, secrets
 │   ├── presentation/     Gestionnaire d'API et tâches planifiées
 │   └── services/         Services de comptes et de transactions
 ├── tests/                Tests automatisés
@@ -185,8 +185,11 @@ Pour comprendre l'ensemble, suivez un virement à partir de `TransferUseCase`, d
 ## Limites connues
 
 - Dans Docker, les comptes sont conservés dans SQLite. L'historique du service des virements reste en mémoire et se perd au redémarrage.
-- Le cache, la file de messages, la saga, CQRS, RBAC et l'audit sont implémentés et testés, mais pas encore branchés sur ces services.
+- Le cache, la file de messages, la saga, CQRS, RBAC, l'audit, les nouveaux essais et la cloison (Bulkhead) sont implémentés et testés, mais pas encore branchés sur ces services. Le disjoncteur, lui, l'est.
+- Personne n'est authentifié, chaque serveur traite un client à la fois, et les montants sont des nombres à virgule flottante.
 - Redis et RabbitMQ figurent dans Docker Compose à titre d'illustration : le code ne s'y connecte pas.
+
+Chaque étape a sa section « Ce qu'il reste à améliorer », et le [jour 30](docs/jour-30/README.md) en fait le bilan.
 
 ## Licence
 

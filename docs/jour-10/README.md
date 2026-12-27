@@ -104,8 +104,8 @@ Les deux banques vivent côte à côte sans se gêner. Et la dépendance n'est p
 cachée : elle est écrite dans `__init__`, à la vue de tous.
 
 Cette façon de faire porte un nom un peu solennel, l'**injection de dépendances**.
-Elle veut simplement dire : ne va pas chercher ce dont tu as besoin, on te
-l'apporte.
+Elle veut simplement dire : n'allez pas chercher ce dont vous avez besoin,
+on vous l'apporte.
 
 ---
 

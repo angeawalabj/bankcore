@@ -35,7 +35,7 @@ les souder l'un à l'autre ?*
 | Pattern | La question à laquelle il répond | Dans BankCore |
 |---|---|---|
 | **Decorator** | Comment ajouter un comportement autour d'un objet ? | [Jour 5](jour-05/README.md) |
-| **Adapter** | Comment brancher deux éléments qui ne parlent pas la même langue ? | [Jour 15](jour-15/README.md) |
+| **Adapter** | Comment brancher deux éléments qui ne parlent pas la même langue ? | [Jour 12](jour-12/README.md), puis [jour 15](jour-15/README.md) |
 | **Facade** | Comment offrir une entrée simple à un système compliqué ? | `BankApplicationService`, [jour 11](jour-11/README.md) |
 | **Composite** | Comment traiter un groupe comme un seul élément ? | Les critères de recherche combinés, [jour 14](jour-14/README.md) |
 | **Proxy** | Comment contrôler l'accès à un objet à sa place ? | `CachingServiceClient`, [jour 17](jour-17/README.md) |
@@ -70,7 +70,9 @@ Ils occupent la seconde moitié du parcours :
 |---|---|---|
 | **Repository** | Comment retrouver des données sans savoir où elles sont ? | [14](jour-14/README.md) |
 | **Unit of Work** | Comment enregistrer plusieurs changements, ou aucun ? | [14](jour-14/README.md) |
+| **Specification** | Comment combiner des critères de recherche ? | [14](jour-14/README.md) |
 | **Ports et adaptateurs** | Comment protéger le métier de la technique ? | [15](jour-15/README.md) |
+| **Outbox** | Comment envoyer un message seulement si l'enregistrement a réussi ? | [18](jour-18/README.md) |
 | **Event Sourcing** | Comment savoir par quelles étapes on est arrivé là ? | [21](jour-21/README.md) |
 | **CQRS** | Comment lire et écrire de deux façons différentes ? | [22](jour-22/README.md) |
 | **Saga** | Comment annuler une opération répartie sur plusieurs services ? | [23](jour-23/README.md) |

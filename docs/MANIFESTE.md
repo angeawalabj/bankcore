@@ -32,7 +32,7 @@ Non pas parce que les développeurs sont mauvais. Mais parce que :
 
 BankCore en est la preuve directe.
 
-Au Jour 1, `ConfigManager` était 80 lignes. Simple, lisible, suffisant.
+Au Jour 1, `ConfigManager` tenait en 150 lignes, commentaires compris. Simple, lisible, suffisant.
 Si on avait essayé d'y intégrer dès le départ les microservices, le CQRS,
 les sagas et l'audit log cryptographique, le projet n'aurait jamais démarré.
 
@@ -154,14 +154,17 @@ C'est une nécessité.**
 ## La conclusion que BankCore rend visible
 
 ```
-30 jours · 64 fichiers source · 28 fichiers de tests
-1 050 tests · 23 602 lignes · 0 réécriture complète
+30 jours · 69 fichiers source · 34 fichiers de tests
+Plus de 1 400 tests · 0 réécriture complète
 ```
 
 Ce résultat n'est pas dû à la brillance du code du Jour 1.
 Il est dû à une règle simple appliquée tous les jours :
 
 > *"Les tests des jours précédents ne cassent jamais."*
+
+Les rares exceptions sont des tests qui protégeaient un défaut, ou un usage retiré exprès.
+L'[ADR-002](adr/ADR-002-backward-compatibility.md) les explique.
 
 Cette règle a forcé chaque changement à être rétrocompatible.
 Cette contrainte a forcé l'utilisation de patterns d'extension plutôt que de modification.

@@ -250,8 +250,8 @@ cherche le secret. Une faute dans `SecretKeys.AUDIT_HMAC_KEY` arrête le program
 
 En écrivant cette page, nous avons cherché les clés de BankCore, comme l'inspecteur. Nous en avons trouvé.
 
-La fabrique du registre d'audit avait prévu le cas où personne ne fournirait de clé : elle en prenait une
-par défaut. Elle s'appelait même `bankcore-default-dev-key-not-for-production`. Un nom très clair, que
+Au jour 26, le registre d'audit avait perdu sa clé par défaut. Il en restait une juste à côté, dans la fabrique
+qui le construit. Elle s'appelait même `bankcore-default-dev-key-not-for-production`. Un nom très clair, que
 personne n'aurait lu, puisque rien ne le signalait. Maintenant, sans clé, pas de registre :
 
 ```python

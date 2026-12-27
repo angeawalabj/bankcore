@@ -211,7 +211,7 @@ voit aucune différence.
 ### Le disjoncteur qui ne sautait jamais
 
 La première version avait tout pour plaire : trois états, un verrou, des statistiques, et une
-quarantaine de tests verts. Branchée sur un vrai réseau, elle ne coupait **jamais**.
+trentaine de tests verts. Branchée sur un vrai réseau, elle ne coupait **jamais**.
 
 Dans les tests, une panne était une exception. Dans la réalité, elle arrive souvent sous la forme d'une
 réponse polie : « 503, service indisponible ». Une réponse, donc un succès. Après vingt pannes de suite,
@@ -344,7 +344,7 @@ Le `finally` est indispensable. Si l'éclaireur échouait sans rendre sa place, 
 jamais envoyé, et le circuit resterait coupé pour toujours.
 
 Dans un vrai serveur, plusieurs clients arrivent au même instant. Il faut alors un verrou autour du test
-et de la réservation, comme au [jour 1](../jour-01/README.md).
+et de la réservation, comme dans la `ConfigManager` du [jour 1](../jour-01/README.md).
 
 </details>
 
