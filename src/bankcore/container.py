@@ -100,7 +100,7 @@ class BankCoreContainer:
         Uses FeeStrategyRegistry (Day 07 — OCP) to resolve the strategy.
         """
         strategy = FeeStrategyRegistry.get(strategy_name)
-        return FeeCalculator(strategy)
+        return FeeCalculator(strategy, alert_system=self._alert_system)
 
     def transaction_pipeline(
         self,

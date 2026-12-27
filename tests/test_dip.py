@@ -21,7 +21,7 @@ sys.path.insert(0, "src")
 
 from bankcore.config_manager import ConfigManager
 from bankcore.account_factory import AccountFactory
-from bankcore.alert_system import AlertSystem
+from bankcore.alert_system import AlertObserver, AlertSystem
 from bankcore.account_type_registry import AccountTypeRegistry
 from bankcore.transaction_service import TransactionService
 from bankcore.account_config import AccountConfigResolver
@@ -330,6 +330,26 @@ class TestBankContainer:
 
         assert pipeline.deposit(alice, 10.0)["success"] is True
         assert pipeline.deposit(alice, 10.0)["success"] is False
+
+    @pytest.mark.parametrize("container_class", [BankContainer, BankCoreContainer])
+    def test_fee_events_go_to_injected_alert_system_only(self, container_class):
+        """Two banks in one program must not share their fee announcements."""
+        spy, global_events = SpyAlertSystem(), []
+
+        class Recorder(AlertObserver):
+            def on_event(self, event):
+                global_events.append(event)
+
+        AlertSystem.get_instance().subscribe_all(Recorder())
+        container = container_class(config=FakeConfig(), alert_system=spy)
+        build     = getattr(container, "build_pipeline", None) or container.transaction_pipeline
+
+        alice = AccountFactory.create("current", "Alice", 1_000.0)
+        bob   = AccountFactory.create("current", "Bob", 0.0)
+        build(log=False).transfer(alice, bob, 100.0)
+
+        assert spy.was_published(EventType.FEE_APPLIED)
+        assert global_events == []
 
     def test_build_with_override_config(self):
         custom    = FakeConfig({"limits.max_transfer_amount": 999.0})
