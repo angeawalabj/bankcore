@@ -7,7 +7,7 @@ Each decorator has one responsibility:
   - ValidationDecorator : input sanity checks before any operation
   - LoggingDecorator    : structured timing + event logging
   - RateLimitDecorator  : per-account transaction frequency cap
-  - FeeDecorator        : calculate and debit fees before transfer
+  - FeeDecorator        : check fees are covered, charge them after transfer
 
 Stack them in any order. The client calls the outermost decorator
 and has no idea how many layers exist underneath.
@@ -237,13 +237,12 @@ class FeeDecorator(TransactionDecorator):
     in BankCore's current model — Day 07 will make this configurable).
 
     Flow:
-      1. Calculate fee via FeeCalculator (Day 04 Strategy)
-      2. Debit fee from source account
-      3. Delegate the original transfer to the wrapped processor
-      4. Annotate the result with fee information
+      1. Estimate the fee (Day 04 Strategy) — no side effects
+      2. Refuse if the source cannot cover the amount AND the fee
+      3. Delegate the transfer to the wrapped processor
+      4. Charge the fee only if the transfer succeeded
 
-    If the source account cannot cover both the transfer amount AND
-    the fee, the operation is rejected before any money moves.
+    A refused transfer is therefore never charged, whatever the reason.
     """
 
     def __init__(
@@ -255,32 +254,32 @@ class FeeDecorator(TransactionDecorator):
         self._calculator = fee_calculator or FeeCalculator(StandardFeeStrategy())
 
     def transfer(self, from_account, to_account, amount: float) -> dict:
-        # Calculate fee first — no side effects yet
-        fee_result = self._calculator.apply_fee(from_account, amount, "transfer")
+        # Estimate first: no money moves and no event is published yet
+        fee = self._calculator.estimate(amount, from_account.account_type)
 
-        if fee_result.fee > 0:
-            # Attempt to debit the fee from the source account
-            fee_paid = from_account.withdraw(
-                fee_result.fee,
-                description=f"Transfer fee ({fee_result.strategy_name})",
-            )
-            if not fee_paid:
-                return {
-                    "success": False,
-                    "reason": (
-                        f"Insufficient funds to cover transfer amount "
-                        f"({amount:.2f} EUR) plus fee ({fee_result.fee:.2f} EUR)."
-                    ),
-                }
+        if from_account.balance - amount - fee < from_account.min_possible_balance:
+            return {
+                "success": False,
+                "reason": (
+                    f"Insufficient funds to cover transfer amount "
+                    f"({amount:.2f} EUR) plus fee ({fee:.2f} EUR)."
+                ),
+            }
 
-        # Delegate the actual transfer
         result = self._wrapped.transfer(from_account, to_account, amount)
 
-        # Annotate result with fee details
+        # Charge only once the transfer has gone through
         if result.get("success"):
-            result["fee"]           = fee_result.fee
-            result["fee_strategy"]  = fee_result.strategy_name
-            result["net_to_sender"] = amount + fee_result.fee
+            fee_result = self._calculator.apply_fee(from_account, amount, "transfer")
+            if fee_result.fee > 0:
+                from_account.withdraw(
+                    fee_result.fee,
+                    description=f"Transfer fee ({fee_result.strategy_name})",
+                )
+            result["fee"]                = fee_result.fee
+            result["fee_strategy"]       = fee_result.strategy_name
+            result["net_to_sender"]      = amount + fee_result.fee
+            result["from_balance_after"] = from_account.balance
 
         return result
 
