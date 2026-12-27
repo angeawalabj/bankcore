@@ -98,6 +98,8 @@ cd docker
 docker compose up --build account-service transaction-service
 ```
 
+Les comptes sont gardés dans un volume. Pour tout effacer : `docker compose down -v`.
+
 Puis, dans un autre terminal :
 
 ```bash
@@ -182,8 +184,8 @@ Pour comprendre l'ensemble, suivez un virement à partir de `TransferUseCase`, d
 
 ## Limites connues
 
-- Les deux services gardent leurs données en mémoire : tout est perdu au redémarrage.
-- SQLite, le cache, la file de messages, la saga, CQRS, RBAC, l'audit et le circuit breaker sont implémentés et testés, mais pas encore branchés sur ces services.
+- Dans Docker, les comptes sont conservés dans SQLite. L'historique du service des virements reste en mémoire et se perd au redémarrage.
+- Le cache, la file de messages, la saga, CQRS, RBAC, l'audit et le circuit breaker sont implémentés et testés, mais pas encore branchés sur ces services.
 - Redis et RabbitMQ figurent dans Docker Compose à titre d'illustration : le code ne s'y connecte pas.
 
 ## Licence
