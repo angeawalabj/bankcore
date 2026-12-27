@@ -296,8 +296,8 @@ avec lui. Le sceau du roi, en vente à la boutique.
 ### Ce qu'il reste à améliorer
 
 - **« Qui ? » reste souvent sans réponse.** `AuditLogger`, l'observateur du [jour 3](../jour-03/README.md),
-  peut maintenant remplir ce journal, il suffit de le lui confier. Mais les opérations ne disent pas
-  encore qui les a demandées, et l'auteur est noté `unknown`.
+  peut maintenant remplir ce journal, il suffit de le lui confier. Mais une opération
+  lancée sans dire qui la demande y est notée `unknown`. Le [jour 27](../jour-27/README.md) s'en occupe.
 - **L'argent part avant la preuve.** L'événement est publié une fois l'opération terminée. Si le disque est
   plein à cet instant, le virement est fait et rien n'est écrit.
 - **Un fichier, un seul programme.** Le journal refuse d'écrire si quelqu'un d'autre a touché au fichier.
