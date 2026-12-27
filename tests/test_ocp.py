@@ -101,10 +101,6 @@ class TestAccountTypeRegistryOCP:
             lambda owner, deposit: YouthAccount(owner, deposit),
             YOUTH_PROFILE,
         )
-        AccountFactory.register(
-            "youth",
-            lambda owner, deposit: YouthAccount(owner, deposit),
-        )
         account = AccountFactory.create("youth", "Charlie", 200.0)
         assert account.account_type == "youth"
         assert account.balance == 200.0
@@ -114,10 +110,6 @@ class TestAccountTypeRegistryOCP:
             "youth",
             lambda owner, deposit: YouthAccount(owner, deposit),
             YOUTH_PROFILE,
-        )
-        AccountFactory.register(
-            "youth",
-            lambda owner, deposit: YouthAccount(owner, deposit),
         )
         account = AccountFactory.create("youth", "Charlie", 1_000.0)
         assert account.withdraw(600.0) is False   # exceeds 500 EUR daily limit
@@ -235,6 +227,16 @@ class TestFeeStrategyRegistryOCP:
 # ---------------------------------------------------------------------------
 
 class TestAccountTypeRegistryInternals:
+
+    def test_register_existing_name_raises_and_keeps_original(self):
+        """Silently replacing "current" would change the rules of every new account."""
+        with pytest.raises(ValueError, match="already registered"):
+            AccountTypeRegistry.register(
+                "current",
+                lambda owner, deposit: CurrentAccount(owner, deposit, daily_limit=1.0),
+            )
+
+        assert AccountFactory.create("current", "Alice", 10.0).daily_limit == 10_000.0
 
     def test_register_empty_name_raises(self):
         with pytest.raises(ValueError):
