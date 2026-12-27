@@ -373,14 +373,11 @@ class AccountCommandHandler:
         account.open(
             cmd.account_id, cmd.owner_name, cmd.account_type,
             cmd.initial_deposit,
+            # Zero in the command means "the default of this account type".
+            # Anything else is recorded as an event (ADR-009).
+            interest_rate=cmd.interest_rate or None,
+            min_balance=cmd.min_balance or None,
         )
-        # set_interest_rate() records InterestRateSet (ADR-009), so a
-        # custom rate survives from_events() even if it differs from
-        # the account type's default.
-        if cmd.interest_rate:
-            account.set_interest_rate(cmd.interest_rate)
-        if cmd.min_balance:
-            account.set_min_balance(cmd.min_balance)
         return self._persist(account)
 
     def _deposit(self, cmd: DepositCommand) -> CommandResult:

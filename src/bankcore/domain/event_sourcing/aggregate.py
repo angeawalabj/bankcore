@@ -25,10 +25,11 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Optional
 
-from bankcore.domain.amounts import is_positive_amount
+from bankcore.domain.amounts import is_positive_amount, is_valid_balance
 from bankcore.domain.domain_events import (
     DomainEvent, AccountOpened, MoneyDeposited, MoneyWithdrawn,
     MoneyTransferred, InterestApplied, FeeCharged, InterestRateSet,
+    MinimumBalanceSet,
 )
 from bankcore.domain.value_objects import Money, AccountId
 from bankcore.domain.event_sourcing.event_store import InProcessEventStore, StoredEvent
@@ -83,12 +84,25 @@ class AccountAggregate:
         owner_name: str,
         account_type: str,
         initial_deposit: float,
-        interest_rate: float = 0.0,
-        min_balance: float = 0.0,
+        interest_rate: Optional[float] = None,
+        min_balance: Optional[float] = None,
     ) -> "AccountAggregate":
-        """Command: open a new account."""
+        """
+        Command: open a new account. A rate or a minimum left out keeps
+        the default of the account type; one that is given is recorded.
+        """
         if self._account_id is not None:
             raise ValueError("Account already opened.")
+        # Check everything first: a refused opening must leave no trace
+        if interest_rate is not None:
+            self._check_rate(interest_rate)
+        if min_balance is not None:
+            self._check_minimum(min_balance)
+            if initial_deposit < min_balance:
+                raise ValueError(
+                    f"Initial deposit {initial_deposit:.2f} is below "
+                    f"the minimum balance {min_balance:.2f}."
+                )
 
         event = AccountOpened(
             aggregate_id=AccountId(account_id),
@@ -97,6 +111,10 @@ class AccountAggregate:
             initial_deposit=Money.eur(initial_deposit),
         )
         self._record(event)
+        if interest_rate is not None:
+            self.set_interest_rate(interest_rate)
+        if min_balance is not None:
+            self.set_min_balance(min_balance)
         return self
 
     def deposit(self, amount: float, description: str = "Deposit") -> "AccountAggregate":
@@ -196,6 +214,9 @@ class AccountAggregate:
         elif isinstance(event, InterestRateSet):
             self._interest_rate = event.new_rate
 
+        elif isinstance(event, MinimumBalanceSet):
+            self._min_balance = event.new_minimum
+
     def _record(self, event: DomainEvent) -> None:
         """Record a new event: apply immediately + add to pending."""
         self._apply(event)
@@ -236,6 +257,10 @@ class AccountAggregate:
         return self._version
 
     @property
+    def min_balance(self) -> float:
+        return self._min_balance
+
+    @property
     def interest_rate(self) -> float:
         return self._interest_rate
 
@@ -247,6 +272,7 @@ class AccountAggregate:
         at any point in the account's life survives from_events() —
         not just the type-based default applied in _apply(AccountOpened).
         """
+        self._check_rate(rate)
         event = InterestRateSet(
             aggregate_id=AccountId(self._account_id),
             new_rate=rate,
@@ -254,8 +280,25 @@ class AccountAggregate:
         self._record(event)
         return self
 
-    def set_min_balance(self, min_bal: float) -> None:
-        self._min_balance = min_bal
+    def set_min_balance(self, min_bal: float) -> "AccountAggregate":
+        """Command: set the lowest balance allowed (negative: overdraft)."""
+        self._check_minimum(min_bal)
+        event = MinimumBalanceSet(
+            aggregate_id=AccountId(self._account_id),
+            new_minimum=min_bal,
+        )
+        self._record(event)
+        return self
+
+    @staticmethod
+    def _check_rate(rate: float) -> None:
+        if not is_valid_balance(rate) or rate < 0:
+            raise ValueError(f"Interest rate must be zero or more, got {rate}.")
+
+    @staticmethod
+    def _check_minimum(minimum: float) -> None:
+        if not is_valid_balance(minimum):
+            raise ValueError(f"Minimum balance must be a number, got {minimum}.")
 
 
 # ---------------------------------------------------------------------------

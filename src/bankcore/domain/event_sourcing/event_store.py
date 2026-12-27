@@ -185,33 +185,41 @@ class InProcessEventStore:
         events: list[DomainEvent],
         expected_version: Optional[int] = None,
     ) -> list[StoredEvent]:
-        """Append multiple events atomically."""
-        stored = []
+        """
+        Append multiple events: all of them, or none.
+
+        expected_version: the version each account concerned must have
+        before this batch.
+        """
         with self._lock:
-            for i, event in enumerate(events):
-                ev = expected_version + i if expected_version is not None else None
-                # Temporarily unlock to reuse append logic — instead inline:
-                agg_id  = str(event.aggregate_id)
-                current = self._versions.get(agg_id, 0)
-
-                if ev is not None and current != ev:
-                    raise ConcurrencyError(
-                        f"Concurrency conflict at event {i} for {agg_id}"
-                    )
-
-                self._seq   += 1
-                new_version  = current + 1
-                s = StoredEvent(
+            # First check everything and prepare everything...
+            versions: dict[str, int] = {}
+            batch: list[StoredEvent] = []
+            for event in events:
+                agg_id = str(event.aggregate_id)
+                if agg_id not in versions:
+                    current = self._versions.get(agg_id, 0)
+                    if expected_version is not None and current != expected_version:
+                        raise ConcurrencyError(
+                            f"Aggregate {agg_id} is at version {current}, "
+                            f"expected {expected_version}. Reload and retry."
+                        )
+                    versions[agg_id] = current
+                versions[agg_id] += 1
+                batch.append(StoredEvent(
                     event=event,
-                    sequence_number=self._seq,
-                    aggregate_version=new_version,
+                    sequence_number=self._seq + len(batch) + 1,
+                    aggregate_version=versions[agg_id],
                     checksum=_compute_checksum(event),
-                )
-                self._events.append(s)
-                self._by_agg.setdefault(agg_id, []).append(s)
-                self._versions[agg_id] = new_version
-                stored.append(s)
-        return stored
+                ))
+
+            # ... then write, when nothing can fail any more
+            for stored in batch:
+                self._events.append(stored)
+                self._by_agg.setdefault(stored.aggregate_id, []).append(stored)
+            self._versions.update(versions)
+            self._seq += len(batch)
+            return batch
 
     # ------------------------------------------------------------------
     # Read
@@ -225,9 +233,22 @@ class InProcessEventStore:
         """
         Return all events for an aggregate, in order.
         from_version: skip events at or below this version (for snapshots).
+
+        Raises CorruptionError if one of them was altered: a balance
+        computed from a falsified event would be wrong without a word.
         """
         events = self._by_agg.get(aggregate_id, [])
-        return [e for e in events if e.aggregate_version > from_version]
+        return self._intact([e for e in events if e.aggregate_version > from_version])
+
+    @staticmethod
+    def _intact(events: list[StoredEvent]) -> list[StoredEvent]:
+        for stored in events:
+            if not stored.verify_checksum():
+                raise CorruptionError(
+                    f"Event {stored.event.event_id} of {stored.aggregate_id} "
+                    f"(version {stored.aggregate_version}) was altered."
+                )
+        return events
 
     def get_version(self, aggregate_id: str) -> int:
         """Return the current version of an aggregate (0 if unknown)."""
@@ -236,8 +257,8 @@ class InProcessEventStore:
     def all_events(self, event_type: str = None) -> list[StoredEvent]:
         """Return all events, optionally filtered by type."""
         if event_type:
-            return [e for e in self._events if e.event_type == event_type]
-        return list(self._events)
+            return self._intact([e for e in self._events if e.event_type == event_type])
+        return self._intact(list(self._events))
 
     def total_event_count(self) -> int:
         return len(self._events)

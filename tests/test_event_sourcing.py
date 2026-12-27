@@ -550,3 +550,56 @@ class TestEventSourcingFullFlow:
         assert "MoneyDeposited" in event_types
         assert "MoneyWithdrawn" in event_types
         assert len(events) == 4   # complete, nothing missing
+
+
+# ---------------------------------------------------------------------------
+# What is not in the journal does not exist
+# ---------------------------------------------------------------------------
+
+class TestSettingsAreEvents:
+
+    def test_overdraft_and_rate_given_at_opening_survive(self, store):
+        account = AccountAggregate().open(
+            "ACC-001", "Alice", "current", 100.0, interest_rate=0.01, min_balance=-200.0
+        )
+        store.append_all(account.pop_pending_events())
+        rebuilt = AccountAggregate.from_events(store.get_events("ACC-001"))
+        assert (rebuilt.interest_rate, rebuilt.min_balance) == (0.01, -200.0)
+        assert rebuilt.withdraw(250.0).balance == -150.0
+        with pytest.raises(ValueError, match="Insufficient"):
+            rebuilt.withdraw(100.0)
+
+    @pytest.mark.parametrize("settings", [
+        {"interest_rate": -0.03}, {"interest_rate": float("nan")},
+        {"min_balance": float("inf")}, {"min_balance": 500.0},
+    ])
+    def test_refused_opening_leaves_no_event(self, settings):
+        account = AccountAggregate()
+        with pytest.raises(ValueError):
+            account.open("ACC-001", "Alice", "current", 100.0, **settings)
+        assert account.pop_pending_events() == []
+
+
+class TestJournalCanBeTrusted:
+
+    @staticmethod
+    def opened(account_id):
+        return AccountAggregate().open(account_id, "Alice", "current", 100.0).pop_pending_events()
+
+    def test_altered_event_is_not_replayed(self, store):
+        from bankcore.domain.event_sourcing.event_store import CorruptionError
+        store.append_all(self.opened("ACC-001") + self.opened("ACC-002"))
+        event = store.get_events("ACC-001")[0].event
+        object.__setattr__(event, "initial_deposit", Money.eur(9_000.0))
+        with pytest.raises(CorruptionError):
+            store.get_events("ACC-001")
+        assert len(store.verify_integrity("ACC-001")) == 1
+        assert len(store.get_events("ACC-002")) == 1   # the others stay readable
+
+    def test_refused_batch_writes_nothing(self, store):
+        store.append_all(self.opened("ACC-002"))
+        with pytest.raises(ConcurrencyError):
+            store.append_all(self.opened("ACC-001") + self.opened("ACC-002"), expected_version=0)
+        assert store.total_event_count() == 1
+        assert store.get_version("ACC-001") == 0
+        assert store.append_all(self.opened("ACC-003"))[0].sequence_number == 2

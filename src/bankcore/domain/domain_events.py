@@ -145,6 +145,18 @@ class InterestRateSet(DomainEvent):
 
 
 @dataclass(frozen=True)
+class MinimumBalanceSet(DomainEvent):
+    """
+    The lowest balance an account may reach was set or changed. Negative
+    for an authorised overdraft, hence a plain number rather than Money.
+    """
+    new_minimum: float = 0.0
+
+    def to_dict(self) -> dict:
+        return {**super().to_dict(), "new_minimum": f"{self.new_minimum:.2f} EUR"}
+
+
+@dataclass(frozen=True)
 class FeeCharged(DomainEvent):
     """A fee was deducted from an account."""
     fee_amount:    Money = field(default_factory=lambda: Money.zero())
