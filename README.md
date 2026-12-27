@@ -185,7 +185,7 @@ Pour comprendre l'ensemble, suivez un virement à partir de `TransferUseCase`, d
 ## Limites connues
 
 - Dans Docker, les comptes sont conservés dans SQLite. L'historique du service des virements reste en mémoire et se perd au redémarrage.
-- Le cache, la file de messages, la saga, CQRS, RBAC, l'audit et le circuit breaker sont implémentés et testés, mais pas encore branchés sur ces services.
+- Le cache, la file de messages, la saga, CQRS, RBAC et l'audit sont implémentés et testés, mais pas encore branchés sur ces services.
 - Redis et RabbitMQ figurent dans Docker Compose à titre d'illustration : le code ne s'y connecte pas.
 
 ## Licence
