@@ -319,16 +319,31 @@ class AuditLogger(AlertObserver):
     Records every bank event for compliance and debugging.
     Subscribes to ALL events via wildcard "*".
 
-    Day 21 will make this write to an immutable append-only log.
+    Give it an ImmutableAuditLog (Day 26) to keep signed entries as well as
+    readable lines. The actor is the event's "actor" metadata, when there is one.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, audit_log=None) -> None:
         self._log: list[str] = []
+        self._audit_log = audit_log
 
     def supported_events(self) -> list[str]:
         return ["*"]   # Receives everything
 
     def on_event(self, event: BankEvent) -> None:
+        if self._audit_log is not None:
+            self._audit_log.append(
+                event.event_type,
+                actor=str(event.metadata.get("actor", "unknown")),
+                resource=event.account_id,
+                payload={
+                    "amount":      event.amount,
+                    "occurred_at": event.timestamp,
+                    # No names: what is signed can no longer be erased
+                    "metadata":    {k: v for k, v in event.metadata.items()
+                                    if "owner" not in k},
+                },
+            )
         entry = (
             f"{event.timestamp.strftime('%Y-%m-%d %H:%M:%S')} | "
             f"{event.event_type:30} | "

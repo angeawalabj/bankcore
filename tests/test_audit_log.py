@@ -350,3 +350,173 @@ class TestAuditLogIntegration:
         log2 = ImmutableAuditLog(secret_key="test-secret-key")
         log2.append("TRANSFER", "alice", "ACC-001", {"amount": 999})   # different
         assert log2.head_hash != head_hash
+
+
+# ---------------------------------------------------------------------------
+# What a forger would really do
+# ---------------------------------------------------------------------------
+
+import dataclasses
+import json
+import os
+
+from bankcore.events import BankEvent, EventType
+from bankcore.infrastructure.audit.audit_log import AuditLogCorruptedError
+
+
+def filled(path=None, key="key"):
+    log = ImmutableAuditLog(key, path)
+    for amount in (100, 9000, 50):
+        log.append("TRANSFER", "bob", "A1", {"amount": amount})
+    return log
+
+
+def kinds(result):
+    return {v.violation_type for v in result.violations}
+
+
+class TestForgery:
+
+    @pytest.mark.parametrize("lie", [
+        {"payload": {"amount": 90}}, {"actor": "carla"}, {"resource": "B7"},
+        {"timestamp": "2020-01-01"}, {"sequence": 7}, {"event_type": "DEPOSIT"},
+    ])
+    def test_any_changed_field_is_seen(self, lie):
+        log = filled()
+        log._entries[1] = dataclasses.replace(log._entries[1], **lie)
+        result = log.verify_chain()
+        assert kinds(result) == {"TAMPERED_CONTENT"}
+        assert result.violations[0].sequence == 2
+        assert not log.verify_entry(log._entries[1])
+
+    def test_recomputing_the_hash_is_not_enough(self):
+        log  = filled()
+        lie  = dataclasses.replace(log._entries[2], actor="carla")
+        log._entries[2] = dataclasses.replace(lie, entry_hash=lie.compute_hash())
+        assert kinds(log.verify_chain()) == {"INVALID_SIGNATURE"}
+
+    def test_witness_sees_a_cut_end(self):
+        log     = filled()
+        witness = log.checkpoint()
+        log._entries.pop()
+        assert log.verify_chain().is_valid
+        assert kinds(log.verify_chain(witness)) == {"MISSING_ENTRIES"}
+        log._entries.clear()
+        assert not log.verify_chain(witness).is_valid
+
+    def test_witness_sees_a_log_redone_with_the_key(self):
+        witness = filled().checkpoint()
+        assert kinds(filled().verify_chain(witness)) == {"REWRITTEN_HISTORY"}
+
+    def test_witness_accepts_growth(self):
+        log     = filled()
+        witness = log.checkpoint()
+        log.append("DEPOSIT", "bob", "A1", {"amount": 1})
+        assert log.verify_chain(witness).is_valid
+
+
+class TestPayload:
+
+    def test_cannot_be_modified(self):
+        entry = ImmutableAuditLog("k").append("X", "a", "r", {"a": {"b": [1]}})
+        with pytest.raises(TypeError):
+            entry.payload["a"] = 2
+        with pytest.raises(TypeError):
+            entry.payload["a"]["b"] = 2
+        with pytest.raises(AttributeError):
+            entry.payload["a"]["b"].append(2)
+
+    def test_is_our_own_copy(self):
+        mine  = {"amount": 1}
+        entry = ImmutableAuditLog("k").append("X", "a", "r", mine)
+        mine["amount"] = 2
+        assert entry.payload == {"amount": 1}
+
+    def test_exported_copy_is_free(self):
+        entry  = ImmutableAuditLog("k").append("X", "a", "r", {"a": {"b": 1}})
+        export = entry.to_dict()
+        export["payload"]["a"]["b"] = 2
+        assert entry.payload["a"]["b"] == 1
+
+    def test_refuses_what_it_could_not_read_again(self):
+        log = ImmutableAuditLog("k")
+        for odd in (object(), float("nan")):
+            with pytest.raises((TypeError, ValueError)):
+                log.append("X", "a", "r", {"odd": odd})
+        assert log.count() == 0
+
+    @pytest.mark.parametrize("key", ["", None])
+    def test_a_key_is_required(self, key):
+        with pytest.raises(ValueError):
+            ImmutableAuditLog(key)
+
+
+class TestFile:
+
+    def test_survives_a_restart(self, tmp_path):
+        path = tmp_path / "audit.jsonl"
+        filled(path)
+        log = ImmutableAuditLog("key", path)
+        log.append("DEPOSIT", "bob", "A1", {"amount": 1, "tags": ["é", {"x": 0.1}]})
+        again = ImmutableAuditLog("key", path)
+        assert again.count() == 4
+        assert again.verify_chain().is_valid
+        assert not ImmutableAuditLog("other", path).verify_chain().is_valid
+
+    def test_edited_file_is_seen(self, tmp_path):
+        path = tmp_path / "audit.jsonl"
+        filled(path)
+        path.write_text(path.read_text().replace("9000", "90"))
+        result = ImmutableAuditLog("key", path).verify_chain()
+        assert result.violations[0].sequence == 2
+
+    @pytest.mark.parametrize("damage", ['{"half": ', "not json\n", '{"a": 1}\n'])
+    def test_unreadable_file_is_refused(self, tmp_path, damage):
+        path = tmp_path / "audit.jsonl"
+        filled(path)
+        with open(path, "a") as file:
+            file.write(damage)
+        with pytest.raises(AuditLogCorruptedError):
+            ImmutableAuditLog("key", path)
+
+    def test_does_not_write_after_someone_else(self, tmp_path):
+        path = tmp_path / "audit.jsonl"
+        log  = filled(path)
+        ImmutableAuditLog("key", path).append("X", "a", "r", {})
+        with pytest.raises(AuditLogCorruptedError):
+            log.append("X", "a", "r", {})
+        assert log.count() == 3
+
+    def test_failed_write_leaves_no_trace(self, tmp_path, monkeypatch):
+        path   = tmp_path / "audit.jsonl"
+        log    = filled(path)
+        before = path.read_bytes()
+
+        def full(fd):
+            raise OSError("disk full")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "fsync", full)
+            with pytest.raises(OSError):
+                log.append("X", "a", "r", {})
+        assert path.read_bytes() == before
+        log.append("X", "a", "r", {})
+        assert ImmutableAuditLog("key", path).verify_chain().is_valid
+
+
+class TestAuditLogger:
+
+    def test_bank_events_reach_the_signed_log(self):
+        from bankcore.container import BankCoreContainer
+        log       = ImmutableAuditLog("key")
+        container = BankCoreContainer()
+        container.wire_default_observers(audit_log=log)
+        container.alert_system.publish(
+            BankEvent(EventType.DEPOSIT, "A1", 20.0, {"actor": "carla", "balance_after": 120.0, "owner": "Alice"}))
+        container.alert_system.publish(BankEvent(EventType.ACCOUNT_CREATED, "A2"))
+
+        first, second = log.all_entries()
+        assert (first.actor, first.resource, first.payload["amount"]) == ("carla", "A1", 20.0)
+        assert "Alice" not in str(first.to_dict())
+        assert second.actor == "unknown"
+        assert log.verify_chain().is_valid

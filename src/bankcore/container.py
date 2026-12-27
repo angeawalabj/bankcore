@@ -138,7 +138,7 @@ class BankCoreContainer:
     # Observer wiring
     # ------------------------------------------------------------------
 
-    def wire_default_observers(self) -> None:
+    def wire_default_observers(self, audit_log=None) -> None:
         """
         Register the standard set of AlertSystem observers.
 
@@ -149,7 +149,7 @@ class BankCoreContainer:
         alerts.subscribe_all(FraudDetector())
         alerts.subscribe_all(NotificationService())
         alerts.subscribe_all(BalanceMonitor())
-        alerts.subscribe_all(AuditLogger())
+        alerts.subscribe_all(AuditLogger(audit_log))   # Day 26: signed entries
 
     # ------------------------------------------------------------------
     # Accessors for shared infrastructure
@@ -239,13 +239,13 @@ class BankContainer:
             config=self._config,
         )
 
-    def register_standard_observers(self):
+    def register_standard_observers(self, audit_log=None):
         from bankcore.alert_system import (
             FraudDetector, NotificationService, BalanceMonitor, AuditLogger,
         )
         if hasattr(self._alert_system, "subscribe_all"):
             for obs in [FraudDetector(), NotificationService(),
-                        BalanceMonitor(), AuditLogger()]:
+                        BalanceMonitor(), AuditLogger(audit_log)]:
                 self._alert_system.subscribe_all(obs)
 
     @classmethod
