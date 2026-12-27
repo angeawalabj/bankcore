@@ -176,7 +176,7 @@ class TestCreateAccountUseCase:
         assert result.data["initial_balance"] == 500.0
 
     def test_returns_account_id(self, app_service):
-        cmd    = CreateAccountCommand("Bob", "savings", 0.0, "system")
+        cmd    = CreateAccountCommand("Bob", "savings", 50.0, "system")
         result = app_service.create_account(cmd)
         assert "account_id" in result.data
         assert len(result.data["account_id"]) > 0

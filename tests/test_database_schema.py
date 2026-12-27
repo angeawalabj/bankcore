@@ -550,6 +550,22 @@ class TestCleanArchitectureSwap:
         assert result_mem["alice_balance_after"] == result_sqlite["alice_balance_after"]
         assert result_mem["bob_balance_after"]   == result_sqlite["bob_balance_after"]
 
+    @pytest.mark.parametrize("storage", ["memory", "sqlite"])
+    def test_savings_below_minimum_is_refused_everywhere(self, conn, container, storage):
+        """Same clear refusal, whatever the storage — and nothing is saved."""
+        repository = (InMemoryAccountRepository() if storage == "memory"
+                      else SQLiteAccountRepository(conn))
+        app = BankApplicationService(container, registry=repository)
+
+        refused = app.create_account(CreateAccountCommand("Zoe", "savings", 49.99, "t"))
+        assert refused.success is False
+        assert refused.error_code == "INITIAL_DEPOSIT_TOO_LOW"
+        assert "50.00" in refused.error
+        assert repository.count() == 0
+
+        accepted = app.create_account(CreateAccountCommand("Zoe", "savings", 50.0, "t"))
+        assert accepted.success is True
+
     def test_data_survives_reconnection(self, container):
         """
         Critical persistence test: data persists across connections.

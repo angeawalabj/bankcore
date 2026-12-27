@@ -168,6 +168,7 @@ class BankAPIHandler:
         code_to_status = {
             "ACCOUNT_NOT_FOUND":    404,
             "INVALID_ACCOUNT_TYPE": 422,
+            "INITIAL_DEPOSIT_TOO_LOW": 422,
             "TRANSFER_REJECTED":    422,
             "DEPOSIT_REJECTED":     422,
             "WITHDRAWAL_REJECTED":  422,

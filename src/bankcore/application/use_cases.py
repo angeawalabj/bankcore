@@ -227,6 +227,14 @@ class CreateAccountUseCase:
             command.initial_deposit,
         )
 
+        # The account states its own minimum; we only turn it into an answer
+        if account.balance < account.min_possible_balance:
+            return UseCaseResult.fail(
+                f"A {account.account_type} account requires an initial deposit "
+                f"of at least {account.min_possible_balance:.2f} EUR.",
+                code="INITIAL_DEPOSIT_TOO_LOW",
+            )
+
         self._registry.save(account)
 
         # Publish account created event via alert system
