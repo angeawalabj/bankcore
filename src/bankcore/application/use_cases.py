@@ -28,6 +28,7 @@ from bankcore.application.commands import (
     CreateAccountCommand, ApplyInterestCommand,
     UseCaseResult,
 )
+from bankcore.application.pending_alerts import PendingAlerts
 from bankcore.application.ports import AccountRepositoryPort
 from bankcore.application.unit_of_work import UnitOfWork
 from bankcore.interfaces import InterestBearing
@@ -80,9 +81,7 @@ class TransferUseCase:
     """
 
     def __init__(self, container: "BankContainer", registry: AccountRepositoryPort) -> None:
-        self._pipeline  = container.build_pipeline(
-            validate=True, log=False, rate_limit=False, apply_fees=False
-        )
+        self._container = container
         self._registry  = registry
         self._metrics   = container.metrics
 
@@ -105,7 +104,13 @@ class TransferUseCase:
             return _fail(f"Account {command.to_account_id} not found.", "ACCOUNT_NOT_FOUND")
 
         # Step 2: execute via pipeline (Decorator stack from Day 05)
-        result = self._pipeline.transfer(from_account, to_account, command.amount)
+        # Its announcements wait until both accounts are saved
+        pending  = PendingAlerts(self._container.alert_system)
+        pipeline = self._container.build_pipeline(
+            validate=True, log=False, rate_limit=False, apply_fees=False,
+            alert_system=pending,
+        )
+        result = pipeline.transfer(from_account, to_account, command.amount)
 
         if not result["success"]:
             return _fail(result.get("reason", "Transfer failed."), "TRANSFER_REJECTED")
@@ -117,6 +122,7 @@ class TransferUseCase:
         uow.register_dirty(from_account)
         uow.register_dirty(to_account)
         uow.commit()
+        pending.release()
 
         # Step 4: observability (Day 20) — only successful transfers count
         # towards latency/amount distributions; failures already counted above.
@@ -138,7 +144,7 @@ class DepositUseCase:
     """Credit an account with a given amount."""
 
     def __init__(self, container: "BankContainer", registry: AccountRepositoryPort) -> None:
-        self._service  = container.transaction_service
+        self._container = container
         self._registry = registry
         self._metrics  = container.metrics
 
@@ -150,7 +156,9 @@ class DepositUseCase:
                 code="ACCOUNT_NOT_FOUND",
             )
 
-        result = self._service.deposit(account, command.amount)
+        pending = PendingAlerts(self._container.alert_system)
+        service = self._container.build_transaction_service(alert_system=pending)
+        result  = service.deposit(account, command.amount)
 
         if not result["success"]:
             return UseCaseResult.fail(
@@ -159,6 +167,7 @@ class DepositUseCase:
             )
 
         self._registry.save(account)
+        pending.release()   # save first, announce second
         self._metrics.increment("deposits_total")
         return UseCaseResult.ok(
             account_id=command.account_id,
@@ -172,7 +181,7 @@ class WithdrawUseCase:
     """Debit an account."""
 
     def __init__(self, container: "BankContainer", registry: AccountRepositoryPort) -> None:
-        self._service  = container.transaction_service
+        self._container = container
         self._registry = registry
         self._metrics  = container.metrics
 
@@ -184,7 +193,9 @@ class WithdrawUseCase:
                 code="ACCOUNT_NOT_FOUND",
             )
 
-        result = self._service.withdraw(account, command.amount)
+        pending = PendingAlerts(self._container.alert_system)
+        service = self._container.build_transaction_service(alert_system=pending)
+        result  = service.withdraw(account, command.amount)
 
         if not result["success"]:
             return UseCaseResult.fail(
@@ -193,6 +204,7 @@ class WithdrawUseCase:
             )
 
         self._registry.save(account)
+        pending.release()   # save first, announce second
         self._metrics.increment("withdrawals_total")
         return UseCaseResult.ok(
             account_id=command.account_id,

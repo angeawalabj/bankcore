@@ -211,13 +211,23 @@ class BankContainer:
     def transaction_service(self):
         return self._core.transaction_service()
 
+    def build_transaction_service(self, alert_system):
+        """A service that reports to the given system instead of the bank's own."""
+        return TransactionService(config=self._config, alert_system=alert_system)
+
     def build_pipeline(self, validate=True, log=True, rate_limit=True,
-                       apply_fees=True, max_per_window=None):
+                       apply_fees=True, max_per_window=None, alert_system=None):
         from bankcore.transaction_decorators import build_pipeline
         from bankcore.fee_calculator import FeeCalculator
         from bankcore.fee_strategy import ZeroFeeStrategy
-        svc  = self._core.transaction_service()
-        calc = FeeCalculator(ZeroFeeStrategy()) if not apply_fees else self._core.fee_calculator()
+        if alert_system is None:
+            svc  = self._core.transaction_service()
+            calc = self._core.fee_calculator()
+        else:
+            svc  = self.build_transaction_service(alert_system)
+            calc = FeeCalculator(alert_system=alert_system)
+        if not apply_fees:
+            calc = FeeCalculator(ZeroFeeStrategy())
         return build_pipeline(
             svc,
             validate=validate,
