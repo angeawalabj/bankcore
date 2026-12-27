@@ -25,6 +25,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta
 
 from bankcore.config_manager import ConfigManager
+from bankcore.domain.amounts import is_positive_amount
 from bankcore.events import BankEvent, EventType
 from bankcore.fee_calculator import FeeCalculator
 from bankcore.fee_strategy import StandardFeeStrategy
@@ -56,21 +57,21 @@ class ValidationDecorator(TransactionDecorator):
     def deposit(self, account, amount: float) -> dict:
         if account is None:
             return {"success": False, "reason": "Account is required."}
-        if not isinstance(amount, (int, float)) or amount <= 0:
+        if not isinstance(amount, (int, float)) or not is_positive_amount(amount):
             return {"success": False, "reason": f"Invalid amount: {amount!r}. Must be positive."}
         return self._wrapped.deposit(account, amount)
 
     def withdraw(self, account, amount: float) -> dict:
         if account is None:
             return {"success": False, "reason": "Account is required."}
-        if not isinstance(amount, (int, float)) or amount <= 0:
+        if not isinstance(amount, (int, float)) or not is_positive_amount(amount):
             return {"success": False, "reason": f"Invalid amount: {amount!r}. Must be positive."}
         return self._wrapped.withdraw(account, amount)
 
     def transfer(self, from_account, to_account, amount: float) -> dict:
         if from_account is None or to_account is None:
             return {"success": False, "reason": "Both accounts are required."}
-        if not isinstance(amount, (int, float)) or amount <= 0:
+        if not isinstance(amount, (int, float)) or not is_positive_amount(amount):
             return {"success": False, "reason": f"Invalid amount: {amount!r}. Must be positive."}
 
         max_amount = self._config.get("limits.max_transfer_amount", 50_000.0)

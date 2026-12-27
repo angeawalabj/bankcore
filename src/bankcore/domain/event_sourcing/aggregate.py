@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Optional
 
+from bankcore.domain.amounts import is_positive_amount
 from bankcore.domain.domain_events import (
     DomainEvent, AccountOpened, MoneyDeposited, MoneyWithdrawn,
     MoneyTransferred, InterestApplied, FeeCharged, InterestRateSet,
@@ -100,7 +101,7 @@ class AccountAggregate:
 
     def deposit(self, amount: float, description: str = "Deposit") -> "AccountAggregate":
         """Command: credit the account."""
-        if amount <= 0:
+        if not is_positive_amount(amount):
             raise ValueError(f"Deposit amount must be positive: {amount}")
 
         event = MoneyDeposited(
@@ -113,7 +114,7 @@ class AccountAggregate:
 
     def withdraw(self, amount: float, description: str = "Withdrawal") -> "AccountAggregate":
         """Command: debit the account."""
-        if amount <= 0:
+        if not is_positive_amount(amount):
             raise ValueError(f"Withdrawal amount must be positive: {amount}")
         if self._balance - amount < self._min_balance:
             raise ValueError(
@@ -131,7 +132,7 @@ class AccountAggregate:
 
     def transfer_out(self, amount: float, to_account_id: str) -> "AccountAggregate":
         """Command: debit for an outgoing transfer."""
-        if amount <= 0:
+        if not is_positive_amount(amount):
             raise ValueError("Transfer amount must be positive.")
         if self._balance - amount < self._min_balance:
             raise ValueError(

@@ -9,6 +9,7 @@ It delegates event construction to EventBuilder.
 from bankcore.account import Account
 from bankcore.alert_system import AlertSystem
 from bankcore.config_manager import ConfigManager
+from bankcore.domain.amounts import is_positive_amount
 from bankcore.event_builder import EventBuilder
 from bankcore.transaction_processor import TransactionProcessor
 
@@ -33,7 +34,7 @@ class TransactionService(TransactionProcessor):
         self._builder      = event_builder or EventBuilder()
 
     def deposit(self, account: Account, amount: float) -> dict:
-        if amount <= 0:
+        if not is_positive_amount(amount):
             return {"success": False, "reason": "Amount must be positive."}
 
         success = account.deposit(amount, description="Deposit via TransactionService")
@@ -49,7 +50,7 @@ class TransactionService(TransactionProcessor):
         }
 
     def withdraw(self, account: Account, amount: float) -> dict:
-        if amount <= 0:
+        if not is_positive_amount(amount):
             return {"success": False, "reason": "Amount must be positive."}
 
         success = account.withdraw(amount, description="Withdrawal via TransactionService")
@@ -68,7 +69,7 @@ class TransactionService(TransactionProcessor):
     def transfer(self, from_account: Account, to_account: Account, amount: float) -> dict:
         max_amount = self._config.get("limits.max_transfer_amount", 50_000.0)
 
-        if amount <= 0:
+        if not is_positive_amount(amount):
             return {"success": False, "reason": "Amount must be positive."}
         if amount > max_amount:
             return {"success": False,

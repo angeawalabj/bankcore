@@ -35,6 +35,7 @@ from bankcore.infrastructure.persistence.in_memory_repository import (
 from bankcore.application.commands import CreateAccountCommand
 from bankcore.application.use_cases import BankApplicationService
 from bankcore.application.specifications import OwnerSpec, TypeSpec
+from bankcore.domain.amounts import is_valid_balance
 from bankcore.protocols import FakeConfig, SpyAlertSystem
 from bankcore.container import BankContainer
 
@@ -164,6 +165,11 @@ class AccountService:
         new_balance = request.body.get("balance")
         if new_balance is None:
             return ServiceResponse(422, {"error": "Missing 'balance' field."})
+        if not is_valid_balance(new_balance):
+            return ServiceResponse(422, {
+                "error": f"Balance must be a number, got {new_balance}.",
+                "code":  "VALIDATION_ERROR",
+            })
 
         # Validate against account constraints
         if new_balance < account.min_possible_balance:

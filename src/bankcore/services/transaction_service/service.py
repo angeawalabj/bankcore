@@ -32,6 +32,7 @@ from typing import Optional
 from bankcore.services.shared.service_client import (
     ServiceClient, ServiceRequest, ServiceResponse,
 )
+from bankcore.domain.amounts import is_positive_amount
 from bankcore.config_manager import ConfigManager
 from bankcore.protocols import FakeConfig
 
@@ -138,7 +139,7 @@ class TransactionMicroservice:
         except (ValueError, TypeError):
             return ServiceResponse(422, {"error": "Invalid amount.", "code": "VALIDATION_ERROR"})
 
-        if amount <= 0:
+        if not is_positive_amount(amount):
             return ServiceResponse(422, {
                 "error": "Amount must be positive.",
                 "code": "VALIDATION_ERROR",
@@ -237,7 +238,7 @@ class TransactionMicroservice:
             amount = float(amount)
         except (ValueError, TypeError):
             return ServiceResponse(422, {"error": "Invalid amount.", "code": "VALIDATION_ERROR"})
-        if amount <= 0:
+        if not is_positive_amount(amount):
             return ServiceResponse(422, {"error": "Amount must be positive.", "code": "VALIDATION_ERROR"})
 
         # Load account
@@ -282,7 +283,7 @@ class TransactionMicroservice:
             amount = float(amount)
         except (ValueError, TypeError):
             return ServiceResponse(422, {"error": "Invalid amount.", "code": "VALIDATION_ERROR"})
-        if amount <= 0:
+        if not is_positive_amount(amount):
             return ServiceResponse(422, {"error": "Amount must be positive.", "code": "VALIDATION_ERROR"})
 
         resp = self._accounts.get(f"/accounts/{account_id}")

@@ -18,6 +18,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Optional
 
+from bankcore.domain.amounts import is_valid_balance
+
 
 @dataclass(frozen=True)
 class Money:
@@ -36,6 +38,8 @@ class Money:
     currency: str
 
     def __post_init__(self):
+        if not is_valid_balance(self.amount):
+            raise ValueError(f"Money amount must be a finite number: {self.amount}")
         if self.amount < 0:
             raise ValueError(
                 f"Money amount cannot be negative: {self.amount}. "

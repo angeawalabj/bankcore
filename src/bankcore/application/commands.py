@@ -20,6 +20,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Optional
 
+from bankcore.domain.amounts import is_positive_amount, is_valid_balance
+
 
 @dataclass(frozen=True)
 class TransferCommand:
@@ -42,7 +44,7 @@ class TransferCommand:
             raise ValueError("from_account_id is required.")
         if not self.to_account_id or not self.to_account_id.strip():
             raise ValueError("to_account_id is required.")
-        if self.amount <= 0:
+        if not is_positive_amount(self.amount):
             raise ValueError(f"Amount must be positive, got {self.amount}.")
         if self.from_account_id == self.to_account_id:
             raise ValueError("Source and destination accounts must differ.")
@@ -60,7 +62,7 @@ class DepositCommand:
     def __post_init__(self):
         if not self.account_id or not self.account_id.strip():
             raise ValueError("account_id is required.")
-        if self.amount <= 0:
+        if not is_positive_amount(self.amount):
             raise ValueError(f"Amount must be positive, got {self.amount}.")
 
 
@@ -76,7 +78,7 @@ class WithdrawCommand:
     def __post_init__(self):
         if not self.account_id or not self.account_id.strip():
             raise ValueError("account_id is required.")
-        if self.amount <= 0:
+        if not is_positive_amount(self.amount):
             raise ValueError(f"Amount must be positive, got {self.amount}.")
 
 
@@ -92,8 +94,8 @@ class CreateAccountCommand:
     def __post_init__(self):
         if not self.owner_name or not self.owner_name.strip():
             raise ValueError("owner_name is required.")
-        if self.initial_deposit < 0:
-            raise ValueError("initial_deposit cannot be negative.")
+        if not is_valid_balance(self.initial_deposit) or self.initial_deposit < 0:
+            raise ValueError("initial_deposit must be a number, zero or more.")
 
 
 @dataclass(frozen=True)
