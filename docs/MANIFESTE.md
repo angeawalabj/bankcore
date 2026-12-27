@@ -182,5 +182,4 @@ pas juste les patterns, mais la discipline de les appliquer dans le temps.
 
 ---
 
-*BankCore — 30 jours de discipline architecturale*  
-*Commencé le 1er février 2026 · Terminé le 6 mars 2026*
+*BankCore — 30 jours de discipline architecturale*
