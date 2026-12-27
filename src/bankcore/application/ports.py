@@ -69,6 +69,18 @@ class AccountRepositoryPort(ABC):
     def find_by_owner(self, owner_name: str) -> List["Account"]:
         """Return all accounts belonging to an owner."""
 
+    def find_by_owner_id(self, owner_id: str) -> List["Account"]:
+        """Return all accounts of one person. Names can be shared, not this."""
+        return [a for a in self.find_all() if a.owner_id == owner_id]
+
+    def find_operation(self, operation_id: str) -> Optional[dict]:
+        """Return an operation already handled, or None (Day 23)."""
+        raise NotImplementedError
+
+    def save_with_operation(self, account: "Account", operation: dict) -> None:
+        """Persist the account and the numbered operation that changed it, together."""
+        raise NotImplementedError
+
     @abstractmethod
     def count(self) -> int:
         """Return total number of accounts."""

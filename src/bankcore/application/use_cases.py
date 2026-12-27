@@ -48,9 +48,17 @@ class AccountRegistry(AccountRepositoryPort):
 
     def __init__(self) -> None:
         self._accounts: dict = {}   # account_id → Account
+        self._operations: dict = {}   # operation_id → operation
 
     def save(self, account) -> None:
         self._accounts[account.account_id] = account
+
+    def find_operation(self, operation_id: str):
+        return self._operations.get(operation_id)
+
+    def save_with_operation(self, account, operation: dict) -> None:
+        self.save(account)
+        self._operations[operation["operation_id"]] = dict(operation)
 
     def find_by_id(self, account_id: str):
         return self._accounts.get(account_id)
@@ -241,11 +249,22 @@ class CreateAccountUseCase:
                 code="INVALID_ACCOUNT_TYPE",
             )
 
+        if command.owner_id is not None:
+            known = self._registry.find_by_owner_id(command.owner_id)
+            if not known:
+                return UseCaseResult.fail(
+                    f"Customer {command.owner_id} not found.", code="OWNER_NOT_FOUND")
+            if known[0].owner_name != command.owner_name:
+                return UseCaseResult.fail(
+                    f"Customer {command.owner_id} has another name.", code="OWNER_MISMATCH")
+
         account = AccountFactory.create(
             command.account_type,
             command.owner_name,
             command.initial_deposit,
         )
+        if command.owner_id is not None:
+            account.owner_id = command.owner_id
 
         # The account states its own minimum; we only turn it into an answer
         if account.balance < account.min_possible_balance:
@@ -269,6 +288,7 @@ class CreateAccountUseCase:
         return UseCaseResult.ok(
             account_id=account.account_id,
             owner_name=account.owner_name,
+            owner_id=account.owner_id,
             account_type=account.account_type,
             initial_balance=account.balance,
             initiated_by=command.initiated_by,
@@ -304,8 +324,20 @@ class ApplyInterestUseCase:
                 code="NOT_INTEREST_BEARING",
             )
 
+        if self._registry.find_operation(command.operation_id):
+            return UseCaseResult.fail(
+                f"Interest for {command.timestamp.year} was already paid "
+                f"to account {command.account_id}.",
+                code="INTEREST_ALREADY_PAID",
+            )
+
         credited = account.apply_interest()
-        self._registry.save(account)
+        self._registry.save_with_operation(account, {
+            "operation_id": command.operation_id,
+            "account_id":   command.account_id,
+            "amount":       credited,
+            "status":       "APPLIED",
+        })
 
         return UseCaseResult.ok(
             account_id=command.account_id,

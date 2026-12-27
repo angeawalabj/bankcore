@@ -487,6 +487,11 @@ class AccountCommandHandler:
         # Interest rate is restored by from_events() — either the type
         # default (_apply(AccountOpened)) or a custom rate recorded via
         # InterestRateSet (ADR-009) when this account was opened.
+        year = datetime.now().year
+        if any(isinstance(stored.event, InterestApplied)
+               and stored.event.occurred_at.year == year
+               for stored in self._store.get_events(cmd.account_id)):
+            return CommandResult.fail(f"Interest for {year} was already paid.")
         account.apply_interest()
         return self._persist(account)
 

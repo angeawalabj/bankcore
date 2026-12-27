@@ -78,6 +78,7 @@ class BankAPIHandler:
                 owner_name=body.get("owner_name", ""),
                 account_type=body.get("account_type", "current"),
                 initial_deposit=float(body.get("initial_deposit", 0.0)),
+                owner_id=body.get("owner_id"),
                 initiated_by=body.get("initiated_by", "api"),
             )
         except (ValueError, TypeError) as e:
@@ -167,6 +168,9 @@ class BankAPIHandler:
         """Map a failed UseCaseResult to an HTTP error response."""
         code_to_status = {
             "ACCOUNT_NOT_FOUND":    404,
+            "OWNER_NOT_FOUND":      404,
+            "OWNER_MISMATCH":       409,
+            "INTEREST_ALREADY_PAID": 409,
             "INVALID_ACCOUNT_TYPE": 422,
             "INITIAL_DEPOSIT_TOO_LOW": 422,
             "TRANSFER_REJECTED":    422,

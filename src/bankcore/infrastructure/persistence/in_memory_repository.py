@@ -55,6 +55,10 @@ class InMemoryAccountRepository(AccountRepositoryPort):
             if a.owner_name.lower() == name
         ]
 
+    def find_by_owner_id(self, owner_id: str) -> List[object]:
+        """Closed accounts included: their owner is still a known customer."""
+        return [a for a in self._store.values() if a.owner_id == owner_id]
+
     def count(self) -> int:
         return len(self.find_all())
 

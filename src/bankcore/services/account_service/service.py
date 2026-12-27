@@ -177,6 +177,7 @@ class AccountService:
                 account_type=body.get("account_type", "current"),
                 initial_deposit=float(body.get("initial_deposit", 0.0)),
                 initiated_by=body.get("initiated_by", "api"),
+                owner_id=body.get("owner_id"),
             )
         except (ValueError, TypeError) as e:
             return ServiceResponse(422, {"error": str(e), "code": "VALIDATION_ERROR"})

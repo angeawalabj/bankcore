@@ -25,7 +25,6 @@ from datetime import date, datetime
 from typing import Optional, List
 
 from bankcore.application.ports import AccountRepositoryPort, DuplicateAccountError
-from bankcore.domain.identifiers import new_id
 from bankcore.infrastructure.persistence.schema import create_schema, get_connection
 from bankcore.transaction_history import TransactionHistory, TransactionRecord
 
@@ -82,7 +81,7 @@ class SQLiteAccountRepository(AccountRepositoryPort):
             raise
 
     def _write(self, account, on_conflict: str = "") -> None:
-        self._ensure_owner(account.owner_name)
+        self._ensure_owner(account.owner_id, account.owner_name)
 
         now = datetime.now().isoformat()
 
@@ -94,7 +93,7 @@ class SQLiteAccountRepository(AccountRepositoryPort):
             VALUES (?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?)
         """ + on_conflict, (
             account.account_id,
-            self._owner_id(account.owner_name),
+            account.owner_id,
             account.account_type,
             account.balance,
             account.min_possible_balance,
@@ -149,11 +148,19 @@ class SQLiteAccountRepository(AccountRepositoryPort):
         return [self._reconstruct(dict(r)) for r in rows]
 
     def find_by_owner(self, owner_name: str) -> List[object]:
-        owner_id = self._owner_id(owner_name)
-        if owner_id is None:
-            return []
+        """By name: several people may share it. See find_by_owner_id()."""
         rows = self._conn.execute(
-            "SELECT * FROM account WHERE owner_id = ? AND status = 'ACTIVE'",
+            "SELECT account.* FROM account JOIN owner USING (owner_id) "
+            "WHERE owner.full_name = ? AND status = 'ACTIVE' "
+            "ORDER BY account.created_at, account.rowid",
+            (owner_name,)
+        ).fetchall()
+        return [self._reconstruct(dict(r)) for r in rows]
+
+    def find_by_owner_id(self, owner_id: str) -> List[object]:
+        """Closed accounts included: their owner is still a known customer."""
+        rows = self._conn.execute(
+            "SELECT * FROM account WHERE owner_id = ? ORDER BY created_at, rowid",
             (owner_id,)
         ).fetchall()
         return [self._reconstruct(dict(r)) for r in rows]
@@ -267,25 +274,14 @@ class SQLiteAccountRepository(AccountRepositoryPort):
     # Owner management
     # ------------------------------------------------------------------
 
-    def _ensure_owner(self, owner_name: str) -> str:
-        """Create owner row if it doesn't exist. Return owner_id."""
-        existing = self._owner_id(owner_name)
-        if existing:
-            return existing
-
-        owner_id = new_id()
+    def _ensure_owner(self, owner_id: str, owner_name: str) -> None:
+        """Create the owner row if this person is new. The name proves nothing."""
         now = datetime.now().isoformat()
         self._conn.execute(
-            "INSERT INTO owner (owner_id, full_name, created_at, updated_at) VALUES (?, ?, ?, ?)",
+            "INSERT OR IGNORE INTO owner (owner_id, full_name, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?)",
             (owner_id, owner_name, now, now)
         )
-        return owner_id
-
-    def _owner_id(self, owner_name: str) -> Optional[str]:
-        row = self._conn.execute(
-            "SELECT owner_id FROM owner WHERE full_name = ?", (owner_name,)
-        ).fetchone()
-        return row[0] if row else None
 
     # ------------------------------------------------------------------
     # Object reconstruction
@@ -315,6 +311,7 @@ class SQLiteAccountRepository(AccountRepositoryPort):
 
         # Override the generated account_id with the stored one
         account.__dict__["account_id"] = row["account_id"]
+        account.owner_id = row["owner_id"]
 
         # Sync balance from database (authoritative source)
         # We use internal _balance to avoid triggering business logic

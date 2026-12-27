@@ -27,6 +27,7 @@ class Account(Readable, Transactable, ABC):
 
         self.account_id: str  = new_id()
         self.owner_name: str  = owner_name
+        self.owner_id: str    = new_id()   # a new person, unless told otherwise
         self._balance: float  = initial_deposit
         self.created_at: date = date.today()
         self._history         = TransactionHistory()
@@ -105,6 +106,7 @@ class Account(Readable, Transactable, ABC):
         return {
             "account_id":        self.account_id,
             "owner_name":        self.owner_name,
+            "owner_id":          self.owner_id,
             "account_type":      self.account_type,
             "balance":           self._balance,
             "created_at":        self.created_at.isoformat(),

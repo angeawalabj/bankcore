@@ -65,6 +65,7 @@ class SchedulerReport:
 class InterestScheduler:
     """
     Primary adapter: drives BankCore to apply interest to all eligible accounts.
+    Running it again the same year pays nothing more: accounts are skipped.
 
     Uses Specification Pattern (Day 14) to find eligible accounts.
     Uses ApplyInterestCommand (Day 11) to execute the operation.
@@ -142,6 +143,10 @@ class InterestScheduler:
 
         previews = []
         for account in eligible.items:
+            if self._repo.find_operation(
+                ApplyInterestCommand(account.account_id, "scheduler").operation_id
+            ):
+                continue   # already paid this year
             interest = account.balance * account.interest_rate
             previews.append({
                 "account_id":   account.account_id,
