@@ -180,6 +180,18 @@ def create_schema(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
+def path_from_url(url: str) -> str:
+    """
+    Turn the configured address into a file path:
+      sqlite:///bankcore.db        -> bankcore.db         (relative)
+      sqlite:////app/data/bank.db  -> /app/data/bank.db   (absolute)
+    """
+    prefix = "sqlite:///"
+    if not url.startswith(prefix) or url == prefix:
+        raise ValueError(f"Expected an address like sqlite:///bank.db, got {url!r}.")
+    return url[len(prefix):]
+
+
 def get_connection(db_path: str = ":memory:") -> sqlite3.Connection:
     """
     Open a SQLite connection with BankCore settings.

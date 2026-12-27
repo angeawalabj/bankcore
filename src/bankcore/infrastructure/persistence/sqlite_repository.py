@@ -151,6 +151,21 @@ class SQLiteAccountRepository(AccountRepositoryPort):
             "SELECT 1 FROM account WHERE account_id = ?", (account_id,)
         ).fetchone() is not None
 
+    def close(self, account_id: str) -> None:
+        """Mark an account as closed. Its row and history are kept."""
+        self._conn.execute(
+            "UPDATE account SET status = 'CLOSED', updated_at = ? WHERE account_id = ?",
+            (datetime.now().isoformat(), account_id),
+        )
+        if self._autocommit:
+            self._conn.commit()
+
+    def is_closed(self, account_id: str) -> bool:
+        return self._conn.execute(
+            "SELECT 1 FROM account WHERE account_id = ? AND status = 'CLOSED'",
+            (account_id,),
+        ).fetchone() is not None
+
     # ------------------------------------------------------------------
     # Transaction history sync
     # ------------------------------------------------------------------

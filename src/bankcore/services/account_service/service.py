@@ -50,21 +50,20 @@ class AccountService:
     FastAPI/Flask router.
 
     Owns:
-        - Its own InMemoryAccountRepository (will be SQLite in production)
-        - Its own BankContainer with FakeConfig for isolation
+        - Its own repository: in memory by default, SQLite in Docker (Day 19)
+        - Its own BankContainer, with FakeConfig unless a config is given
         - No reference to TransactionService
     """
 
     SERVICE_NAME = "account-service"
 
-    def __init__(self) -> None:
+    def __init__(self, repository=None, config=None) -> None:
         self._container = BankContainer.build(
-            config=FakeConfig(),
+            config=config or FakeConfig(),
             alert_system=SpyAlertSystem(),
         )
-        self._repo = InMemoryAccountRepository()
+        self._repo = InMemoryAccountRepository() if repository is None else repository
         self._app  = BankApplicationService(self._container, registry=self._repo)
-        self._closed: set[str] = set()   # ids of closed accounts, kept for reference
 
     # ------------------------------------------------------------------
     # HTTP-style router
@@ -122,9 +121,7 @@ class AccountService:
             spec = (spec & type_spec) if spec else type_spec
 
         page = self._repo.find(spec, page=1, page_size=1000)
-        accounts = [
-            a.get_info() for a in page.items if a.account_id not in self._closed
-        ]
+        accounts = [a.get_info() for a in page.items]
         return ServiceResponse(200, {
             "accounts": accounts,
             "count":    len(accounts),
@@ -141,7 +138,7 @@ class AccountService:
         # Include min_possible_balance for TransactionService validation
         info["min_possible_balance"] = account.min_possible_balance
         info["daily_limit"] = getattr(account, "daily_limit", None)   # None: no limit
-        info["status"] = "CLOSED" if account_id in self._closed else "ACTIVE"
+        info["status"] = "CLOSED" if self._repo.is_closed(account_id) else "ACTIVE"
         return ServiceResponse(200, info)
 
     def _get_profile(self, account_id: str) -> ServiceResponse:
@@ -186,7 +183,7 @@ class AccountService:
         if account is None:
             return ServiceResponse(404, {"error": f"Account {account_id} not found."})
 
-        if account_id in self._closed:
+        if self._repo.is_closed(account_id):
             return ServiceResponse(422, {
                 "error": f"Account {account_id} is closed.",
                 "code":  "ACCOUNT_CLOSED",
@@ -234,7 +231,7 @@ class AccountService:
                 ),
                 "code": "ACCOUNT_NOT_EMPTY",
             })
-        self._closed.add(account_id)
+        self._repo.close(account_id)
         return ServiceResponse(200, {"account_id": account_id, "status": "CLOSED"})
 
     # ------------------------------------------------------------------
@@ -242,7 +239,7 @@ class AccountService:
     # ------------------------------------------------------------------
 
     @property
-    def repository(self) -> InMemoryAccountRepository:
+    def repository(self):
         return self._repo
 
     @property

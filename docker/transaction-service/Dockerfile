@@ -1,54 +1,41 @@
 # TransactionService — Dockerfile
-# Identical structure to AccountService — consistency by design.
 #
-# Build: docker build -t bankcore/transaction-service:latest .
-# Run:   docker run -p 8002:8002 -e ACCOUNT_SERVICE_URL=http://account-service:8001 \
-#               bankcore/transaction-service:latest
+# The application only uses the standard library (ADR-001): there is nothing
+# to install, so there is no build stage, no compiler and no pip.
+#
+# Build (from the project root):
+#   docker build -t bankcore/transaction-service:latest -f docker/transaction-service/Dockerfile .
 
-FROM python:3.12-slim AS builder
-
-WORKDIR /build
-
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends gcc \
-    && rm -rf /var/lib/apt/lists/*
-
-COPY requirements.txt .
-RUN pip install --no-cache-dir --prefix=/install -r requirements.txt
-
-FROM python:3.12-slim AS runtime
+FROM python:3.12-slim
 
 LABEL maintainer="BankCore Architecture Challenge"
 LABEL service="transaction-service"
 LABEL version="1.0.0"
 
+# Show each print at once in "docker logs"; don't write .pyc files
+ENV PYTHONUNBUFFERED=1
+ENV PYTHONDONTWRITEBYTECODE=1
+
+# Security: run as non-root user
 RUN addgroup --system bankcore && \
     adduser --system --ingroup bankcore --no-create-home bankcore
 
 WORKDIR /app
 
-COPY --from=builder /install /usr/local
+# Source code last: it changes most often
+COPY docker/transaction-service/entrypoint.sh docker/transaction-service/server.py ./
 COPY src/bankcore/ ./bankcore/
-COPY docker/transaction-service/entrypoint.sh ./entrypoint.sh
-COPY docker/transaction-service/server.py ./server.py
-
-RUN mkdir -p /app/data && chown bankcore:bankcore /app/data
 
 USER bankcore
 
+# Defaults, overridable with docker run -e or compose
 ENV BANKCORE_ENVIRONMENT=production
+ENV ACCOUNT_SERVICE_URL=http://account-service:8001
 ENV SERVICE_PORT=8002
 ENV SERVICE_HOST=0.0.0.0
-ENV ACCOUNT_SERVICE_URL=http://account-service:8001
 
 HEALTHCHECK --interval=10s --timeout=5s --start-period=10s --retries=3 \
-    CMD python -c "\
-import urllib.request, sys; \
-try: \
-    urllib.request.urlopen('http://localhost:8002/health', timeout=3); \
-    sys.exit(0) \
-except: \
-    sys.exit(1)"
+    CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8002/health', timeout=3)"]
 
 EXPOSE 8002
 

@@ -8,21 +8,21 @@ echo "[entrypoint] Environment: ${BANKCORE_ENVIRONMENT:-development}"
 echo "[entrypoint] Port: ${SERVICE_PORT:-8002}"
 echo "[entrypoint] AccountService URL: ${ACCOUNT_SERVICE_URL:-http://account-service:8001}"
 
-# Wait for AccountService to be ready (max 30s)
+# Stop at once if asked to while still waiting
+trap 'exit 143' TERM INT
+
+# Wait for AccountService to be ready (max 30 attempts)
+# An error makes Python exit with 1, an answer lets it end with 0.
 echo "[entrypoint] Waiting for AccountService..."
 RETRIES=0
 MAX_RETRIES=30
 until python -c "
-import urllib.request, sys
-try:
-    urllib.request.urlopen('${ACCOUNT_SERVICE_URL:-http://account-service:8001}/health', timeout=2)
-    sys.exit(0)
-except:
-    sys.exit(1)
+import urllib.request
+urllib.request.urlopen('${ACCOUNT_SERVICE_URL:-http://account-service:8001}/health', timeout=2)
 " 2>/dev/null; do
     RETRIES=$((RETRIES + 1))
     if [ $RETRIES -ge $MAX_RETRIES ]; then
-        echo "[entrypoint] AccountService not ready after ${MAX_RETRIES}s — aborting."
+        echo "[entrypoint] AccountService not ready after ${MAX_RETRIES} attempts — aborting."
         exit 1
     fi
     echo "[entrypoint] AccountService not ready yet (attempt $RETRIES/$MAX_RETRIES)..."
@@ -31,13 +31,6 @@ done
 
 echo "[entrypoint] AccountService is ready. Starting TransactionService."
 
-trap 'kill -TERM $PID' TERM INT
-
-python server.py &
-PID=$!
-
-wait $PID
-EXIT_CODE=$?
-
-echo "[entrypoint] TransactionService stopped with exit code $EXIT_CODE"
-exit $EXIT_CODE
+# "exec" replaces this shell with Python. Python then receives the stop
+# signal directly, and Docker waits for it to finish.
+exec python server.py

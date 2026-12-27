@@ -13,6 +13,9 @@ They catch common Docker config mistakes:
   - Wrong port exposure
   - Missing environment variable declarations
   - Entrypoint not referencing the right script
+
+Whether the scripts and servers really work is checked by running them,
+in test_docker_services.py.
 """
 
 import sys
@@ -46,9 +49,13 @@ class TestAccountServiceDockerfile:
     def test_uses_slim_base_image(self, dockerfile):
         assert "python:3.12-slim" in dockerfile
 
-    def test_multi_stage_build(self, dockerfile):
-        assert "AS builder" in dockerfile
-        assert "AS runtime" in dockerfile
+    def test_installs_nothing_the_service_does_not_use(self, dockerfile):
+        """Standard library only (ADR-001): no compiler, no test tools."""
+        assert "pip install" not in dockerfile
+        assert "apt-get" not in dockerfile
+
+    def test_logs_are_not_held_back(self, dockerfile):
+        assert "PYTHONUNBUFFERED=1" in dockerfile
 
     def test_non_root_user(self, dockerfile):
         assert "adduser" in dockerfile
@@ -72,9 +79,6 @@ class TestAccountServiceDockerfile:
     def test_data_directory_created(self, dockerfile):
         assert "mkdir -p /app/data" in dockerfile
 
-    def test_no_cache_in_pip_install(self, dockerfile):
-        assert "--no-cache-dir" in dockerfile
-
 
 # ---------------------------------------------------------------------------
 # Dockerfile — TransactionService
@@ -89,9 +93,13 @@ class TestTransactionServiceDockerfile:
     def test_uses_slim_base_image(self, dockerfile):
         assert "python:3.12-slim" in dockerfile
 
-    def test_multi_stage_build(self, dockerfile):
-        assert "AS builder" in dockerfile
-        assert "AS runtime" in dockerfile
+    def test_installs_nothing_the_service_does_not_use(self, dockerfile):
+        """Standard library only (ADR-001): no compiler, no test tools."""
+        assert "pip install" not in dockerfile
+        assert "apt-get" not in dockerfile
+
+    def test_logs_are_not_held_back(self, dockerfile):
+        assert "PYTHONUNBUFFERED=1" in dockerfile
 
     def test_non_root_user(self, dockerfile):
         assert "USER bankcore" in dockerfile
@@ -199,11 +207,6 @@ class TestEntrypointScripts:
     def test_account_entrypoint_starts_server(self):
         content = read_file(os.path.join(ACCOUNT_DIR, "entrypoint.sh"))
         assert "python server.py" in content
-
-    def test_account_entrypoint_handles_sigterm(self):
-        content = read_file(os.path.join(ACCOUNT_DIR, "entrypoint.sh"))
-        assert "TERM" in content
-        assert "trap" in content
 
     def test_tx_entrypoint_waits_for_account_service(self):
         content = read_file(os.path.join(TX_DIR, "entrypoint.sh"))

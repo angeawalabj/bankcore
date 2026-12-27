@@ -1,10 +1,8 @@
-version: '3.9'
-
 # BankCore — Test Compose
 # Runs integration tests against real containers in CI.
 #
 # Usage:
-#   docker-compose -f docker-compose.test.yml up --build --exit-code-from test-runner
+#   docker compose -f docker-compose.test.yml up --build --exit-code-from test-runner
 #
 # Exit code reflects test-runner container exit code (0 = pass, 1 = fail).
 
@@ -62,5 +60,5 @@ services:
       transaction-service:
         condition: service_healthy
     command: >
-      sh -c "pip install pytest --quiet &&
+      sh -c "pip install -r requirements.txt --quiet &&
              PYTHONPATH=src python -m pytest tests/ -v --tb=short"

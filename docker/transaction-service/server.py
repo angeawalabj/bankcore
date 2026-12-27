@@ -24,7 +24,7 @@ import threading
 import urllib.request
 import urllib.error
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlencode, urlparse
 
 sys.path.insert(0, "/app")
 
@@ -32,7 +32,7 @@ from bankcore.services.shared.service_client import (
     ServiceClient, ServiceRequest, ServiceResponse,
 )
 from bankcore.services.transaction_service.service import TransactionMicroservice
-from bankcore.protocols import FakeConfig
+from bankcore.config_manager import ConfigManager
 
 
 def make_http_handler(base_url: str) -> callable:
@@ -43,6 +43,8 @@ def make_http_handler(base_url: str) -> callable:
     """
     def handler(req: ServiceRequest) -> ServiceResponse:
         url = f"{base_url}{req.path}"
+        if req.params:
+            url += "?" + urlencode(req.params)
 
         if req.method == "GET":
             http_req = urllib.request.Request(url, method="GET")
@@ -70,7 +72,7 @@ def make_http_handler(base_url: str) -> callable:
 _account_service_url = os.environ.get("ACCOUNT_SERVICE_URL", "http://account-service:8001")
 _account_handler     = make_http_handler(_account_service_url)
 _account_client      = ServiceClient("account-service", _account_handler)
-_tx_service          = TransactionMicroservice(_account_client, FakeConfig())
+_tx_service          = TransactionMicroservice(_account_client, ConfigManager.get_instance())
 _server              = None
 
 
@@ -80,7 +82,8 @@ class TransactionServiceHandler(BaseHTTPRequestHandler):
         print(f"[TransactionService] {self.address_string()} - {format % args}")
 
     def do_GET(self):
-        path = self.path.rstrip("/")
+        request = self._request()
+        path    = request.path
 
         if path == "/health":
             self._respond(200, {"status": "ok", "service": "transaction-service"})
@@ -101,15 +104,22 @@ class TransactionServiceHandler(BaseHTTPRequestHandler):
                 })
             return
 
-        req  = ServiceRequest("GET", path)
-        resp = _tx_service.handle(req)
+        resp = _tx_service.handle(request)
         self._respond(resp.status_code, resp.body)
 
     def do_POST(self):
-        body = self._read_body()
-        req  = ServiceRequest("POST", self.path.rstrip("/"), body=body)
-        resp = _tx_service.handle(req)
+        resp = _tx_service.handle(self._request(self._read_body()))
         self._respond(resp.status_code, resp.body)
+
+    def _request(self, body: dict = None) -> ServiceRequest:
+        """Translate the HTTP request, filters after the "?" included."""
+        url = urlparse(self.path)
+        return ServiceRequest(
+            method=self.command,
+            path=url.path.rstrip("/"),
+            body=body or {},
+            params=dict(parse_qsl(url.query)),
+        )
 
     def _read_body(self) -> dict:
         length = int(self.headers.get("Content-Length", 0))

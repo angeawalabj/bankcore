@@ -553,3 +553,52 @@ class TestRulesSurviveTheSplit:
         account_id = self._open(account_svc, "current", 0.0)
         assert self._close(account_svc, account_id).status_code == 200
         assert self._close(account_svc, account_id).status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# Day 19: closing an account, whatever the storage
+# ---------------------------------------------------------------------------
+
+class TestClosingInBothRepositories:
+
+    @pytest.fixture(params=["memory", "sqlite"])
+    def repo(self, request):
+        from bankcore.infrastructure.persistence.in_memory_repository import InMemoryAccountRepository
+        from bankcore.infrastructure.persistence.schema import get_connection
+        from bankcore.infrastructure.persistence.sqlite_repository import SQLiteAccountRepository
+        if request.param == "memory":
+            yield InMemoryAccountRepository()
+            return
+        conn = get_connection()
+        yield SQLiteAccountRepository(conn)
+        conn.close()
+
+    def test_closed_account_is_kept_but_no_longer_listed(self, repo):
+        service = AccountService(repo)
+        body = {"owner_name": "Alice", "initial_deposit": 0}
+        account_id = service.handle(ServiceRequest("POST", "/accounts", body)).body["account_id"]
+        assert not repo.is_closed(account_id)
+
+        service.handle(ServiceRequest("DELETE", f"/accounts/{account_id}"))
+
+        assert repo.is_closed(account_id)
+        assert repo.find_by_id(account_id) is not None
+        assert (repo.count(), repo.find_all(), repo.find().total) == (0, [], 0)
+        assert repo.find_by_owner("Alice") == []
+
+
+class TestDatabaseAddress:
+
+    @pytest.mark.parametrize("url, path", [
+        ("sqlite:///bankcore.db", "bankcore.db"),
+        ("sqlite:////app/data/accounts.db", "/app/data/accounts.db"),
+    ])
+    def test_path(self, url, path):
+        from bankcore.infrastructure.persistence.schema import path_from_url
+        assert path_from_url(url) == path
+
+    @pytest.mark.parametrize("url", ["postgres://bank", "sqlite:///", "bank.db"])
+    def test_unknown_address_is_refused(self, url):
+        from bankcore.infrastructure.persistence.schema import path_from_url
+        with pytest.raises(ValueError):
+            path_from_url(url)
