@@ -1,5 +1,7 @@
 # BankCore : apprendre l'architecture logicielle en Python avec un système bancaire
 
+[![Tests](https://github.com/angeawalabj/bankcore/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/angeawalabj/bankcore/actions/workflows/tests.yml)
+
 **BankCore est un projet open source qui explique l'architecture logicielle par la pratique : 30 étapes, un seul système bancaire en Python, des design patterns aux microservices.** Chaque étape part d'un problème concret, présente une solution et la vérifie par des tests.
 
 > *Learn software architecture in Python by building a banking system: design patterns, SOLID, Clean and Hexagonal Architecture, CQRS, Event Sourcing, Saga and microservices. Documentation in French.*
@@ -61,6 +63,8 @@ source .venv/bin/activate
 pip install -r requirements.txt
 PYTHONPATH=src python -m pytest tests/
 ```
+
+GitHub lance ces mêmes tests à chaque modification proposée.
 
 ### Faire un premier virement
 
