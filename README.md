@@ -183,7 +183,7 @@ Pour comprendre l'ensemble, suivez un virement à partir de `TransferUseCase`, d
 ## Limites connues
 
 - Les deux services gardent leurs données en mémoire : tout est perdu au redémarrage.
-- SQLite, le cache, la saga, CQRS, RBAC, l'audit et le circuit breaker sont implémentés et testés, mais pas encore branchés sur ces services.
+- SQLite, le cache, la file de messages, la saga, CQRS, RBAC, l'audit et le circuit breaker sont implémentés et testés, mais pas encore branchés sur ces services.
 - Redis et RabbitMQ figurent dans Docker Compose à titre d'illustration : le code ne s'y connecte pas.
 
 ## Licence

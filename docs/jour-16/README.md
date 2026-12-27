@@ -396,8 +396,8 @@ PYTHONPATH=src python -m pytest tests/test_microservices.py
 
 ## La suite
 
-Quatre messages par virement, dont deux seulement pour relire des informations qui changent
-rarement : le nom, le type de compte. Au [jour 17](../jour-17/README.md), la banque apprend
-à se souvenir de ce qu'on vient de lui dire, et découvre qu'un souvenir peut mentir.
+Quatre messages par virement, et un autre à chaque fois qu'un écran affiche le nom du client.
+Il ne change pourtant presque jamais. Au [jour 17](../jour-17/README.md), la banque apprend à
+se souvenir de ce qu'on vient de lui dire, et découvre qu'un souvenir peut mentir.
 
 [← Jour 15](../jour-15/README.md) · [Accueil](../../README.md)
