@@ -258,6 +258,7 @@ class NotificationService(AlertObserver):
         return [
             EventType.TRANSFER,
             EventType.DEPOSIT,
+            EventType.WITHDRAWAL,
             EventType.LOW_BALANCE,
             EventType.LARGE_TRANSACTION,
         ]
@@ -270,6 +271,10 @@ class NotificationService(AlertObserver):
         elif event.is_type(EventType.DEPOSIT):
             print(f"[NotificationService] SMS → Account {event.account_id}: "
                   f"Deposit of {event.amount:.2f} EUR received.")
+
+        elif event.is_type(EventType.WITHDRAWAL):
+            print(f"[NotificationService] SMS → Account {event.account_id}: "
+                  f"Withdrawal of {event.amount:.2f} EUR processed.")
 
         elif event.is_type(EventType.LOW_BALANCE):
             threshold = event.metadata.get("threshold", 0)

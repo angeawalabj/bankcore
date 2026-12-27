@@ -392,3 +392,21 @@ class TestTransactionServiceObserverIntegration:
         event = recorder.received[0]
         assert "balance_after" in event.metadata
         assert event.metadata["balance_after"] == 600.0
+
+
+# ---------------------------------------------------------------------------
+# NotificationService
+# ---------------------------------------------------------------------------
+
+class TestNotificationService:
+
+    def test_client_is_notified_of_withdrawal(self, capsys):
+        """A real withdrawal must reach the client, not just transfers and deposits."""
+        AlertSystem.get_instance().subscribe_all(NotificationService())
+        alice = AccountFactory.create("current", "Alice", 500.0)
+
+        TransactionService().withdraw(alice, 100.0)
+
+        output = capsys.readouterr().out
+        assert alice.account_id in output
+        assert "Withdrawal of 100.00 EUR" in output
