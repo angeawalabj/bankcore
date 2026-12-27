@@ -30,7 +30,6 @@ from bankcore.application.commands import (
 )
 from bankcore.application.ports import AccountRepositoryPort
 from bankcore.application.unit_of_work import UnitOfWork
-from bankcore.infrastructure.monitoring.metrics import MetricsRegistry
 from bankcore.interfaces import InterestBearing
 
 if TYPE_CHECKING:
@@ -85,14 +84,15 @@ class TransferUseCase:
             validate=True, log=False, rate_limit=False, apply_fees=False
         )
         self._registry  = registry
+        self._metrics   = container.metrics
 
     def execute(self, command: TransferCommand) -> UseCaseResult:
         import time
-        metrics = MetricsRegistry.get_instance()
+        metrics = self._metrics
         started = time.perf_counter()
 
         def _fail(reason: str, code: str) -> UseCaseResult:
-            metrics.counter("transfers_failed_total").inc()
+            metrics.increment("transfers_failed_total")
             return UseCaseResult.fail(reason, code=code)
 
         # Step 1: load domain objects
@@ -120,9 +120,9 @@ class TransferUseCase:
 
         # Step 4: observability (Day 20) — only successful transfers count
         # towards latency/amount distributions; failures already counted above.
-        metrics.counter("transfers_total").inc()
-        metrics.histogram("transfer_latency_ms").observe((time.perf_counter() - started) * 1000)
-        metrics.histogram("transfer_amount_eur").observe(command.amount)
+        metrics.increment("transfers_total")
+        metrics.observe("transfer_latency_ms", (time.perf_counter() - started) * 1000)
+        metrics.observe("transfer_amount_eur", command.amount)
 
         return UseCaseResult.ok(
             from_account_id=command.from_account_id,
@@ -140,6 +140,7 @@ class DepositUseCase:
     def __init__(self, container: "BankContainer", registry: AccountRepositoryPort) -> None:
         self._service  = container.transaction_service
         self._registry = registry
+        self._metrics  = container.metrics
 
     def execute(self, command: DepositCommand) -> UseCaseResult:
         account = self._registry.find_by_id(command.account_id)
@@ -158,7 +159,7 @@ class DepositUseCase:
             )
 
         self._registry.save(account)
-        MetricsRegistry.get_instance().counter("deposits_total").inc()
+        self._metrics.increment("deposits_total")
         return UseCaseResult.ok(
             account_id=command.account_id,
             amount=command.amount,
@@ -173,6 +174,7 @@ class WithdrawUseCase:
     def __init__(self, container: "BankContainer", registry: AccountRepositoryPort) -> None:
         self._service  = container.transaction_service
         self._registry = registry
+        self._metrics  = container.metrics
 
     def execute(self, command: WithdrawCommand) -> UseCaseResult:
         account = self._registry.find_by_id(command.account_id)
@@ -191,7 +193,7 @@ class WithdrawUseCase:
             )
 
         self._registry.save(account)
-        MetricsRegistry.get_instance().counter("withdrawals_total").inc()
+        self._metrics.increment("withdrawals_total")
         return UseCaseResult.ok(
             account_id=command.account_id,
             amount=command.amount,

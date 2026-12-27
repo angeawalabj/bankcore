@@ -183,11 +183,13 @@ class BankContainer:
     Uses BankCoreContainer internally for service wiring.
     """
 
-    def __init__(self, config=None, alert_system=None) -> None:
+    def __init__(self, config=None, alert_system=None, metrics=None) -> None:
         from bankcore.config_manager import ConfigManager
         from bankcore.alert_system import AlertSystem
+        from bankcore.infrastructure.monitoring.metrics import MetricsRegistry
         self._config       = config       or ConfigManager.get_instance()
         self._alert_system = alert_system or AlertSystem.get_instance()
+        self._metrics      = metrics if metrics is not None else MetricsRegistry.get_instance()
         self._core         = BankCoreContainer(
             config=self._config,
             alert_system=self._alert_system,
@@ -200,6 +202,10 @@ class BankContainer:
     @property
     def alert_system(self):
         return self._alert_system
+
+    @property
+    def metrics(self):
+        return self._metrics
 
     @property
     def transaction_service(self):
@@ -233,8 +239,8 @@ class BankContainer:
                 self._alert_system.subscribe_all(obs)
 
     @classmethod
-    def build(cls, config=None, alert_system=None, **kwargs) -> "BankContainer":
-        return cls(config=config, alert_system=alert_system)
+    def build(cls, config=None, alert_system=None, metrics=None, **kwargs) -> "BankContainer":
+        return cls(config=config, alert_system=alert_system, metrics=metrics)
 
     @classmethod
     def build_for_testing(cls) -> "BankContainer":

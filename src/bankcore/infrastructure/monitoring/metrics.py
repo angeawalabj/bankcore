@@ -26,6 +26,8 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Optional
 
+from bankcore.application.ports import MetricsPort
+
 
 # ---------------------------------------------------------------------------
 # Counter
@@ -165,7 +167,7 @@ class Histogram:
 # MetricsRegistry — Singleton
 # ---------------------------------------------------------------------------
 
-class MetricsRegistry:
+class MetricsRegistry(MetricsPort):
     """
     Central registry for all BankCore metrics.
     Singleton pattern (Day 01) — one registry per process.
@@ -211,6 +213,16 @@ class MetricsRegistry:
         if name not in self._histograms:
             self._histograms[name] = Histogram(name, description)
         return self._histograms[name]
+
+    # ------------------------------------------------------------------
+    # MetricsPort — what the Application layer sees
+    # ------------------------------------------------------------------
+
+    def increment(self, name: str) -> None:
+        self.counter(name).inc()
+
+    def observe(self, name: str, value: float) -> None:
+        self.histogram(name).observe(value)
 
     # ------------------------------------------------------------------
     # Snapshot

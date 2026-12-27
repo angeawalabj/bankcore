@@ -76,6 +76,23 @@ class NotificationPort(ABC):
         """Dispatch a domain event to all registered handlers."""
 
 
+class MetricsPort(ABC):
+    """
+    Port: what the Application layer needs to measure its activity.
+
+    A Use Case says "one more transfer" — it does NOT know who keeps
+    the count, nor on which dashboard it ends up (Day 20).
+    """
+
+    @abstractmethod
+    def increment(self, name: str) -> None:
+        """Add one to the named counter."""
+
+    @abstractmethod
+    def observe(self, name: str, value: float) -> None:
+        """Record one measured value (a duration, an amount...)."""
+
+
 class DomainEventStorePort(ABC):
     """
     Port: what Event Sourcing (Day 21) needs to persist domain events.
