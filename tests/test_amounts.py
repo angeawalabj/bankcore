@@ -96,6 +96,7 @@ class TestNotAnAmount:
                 "from_account_id": alice, "to_account_id": bob}
         for path in ("/transfers", "/deposits", "/withdrawals"):
             assert bank.post(path, body).status_code == 422
-        response = accounts.patch(f"/accounts/{alice}/balance", {"balance": amount})
+        response = accounts.post(
+            f"/accounts/{alice}/movements", {"amount": amount, "operation_id": "op"})
         assert response.status_code == 422
         assert accounts.get(f"/accounts/{alice}").body["balance"] == 500.0

@@ -279,25 +279,27 @@ class TestCachingServiceClient:
         # POST should not be cached — stats show miss (it's not a GET)
         assert caching_client.stats.hits == 0
 
-    def test_patch_bypasses_cache(self, caching_client, alice_id):
+    def test_movement_bypasses_cache(self, caching_client, alice_id):
         # First, cache the profile
         caching_client.get(f"/accounts/{alice_id}/profile")
         assert caching_client.stats.hits == 0   # miss
 
-        # Patch invalidates cache
-        caching_client.patch(f"/accounts/{alice_id}/balance", {"balance": 1500.0})
+        # A movement invalidates the cache
+        caching_client.post(
+            f"/accounts/{alice_id}/movements", {"amount": -500.0, "operation_id": "op"})
 
         # Next GET should be a miss (cache was invalidated)
         caching_client.get(f"/accounts/{alice_id}/profile")
         assert caching_client.stats.hits == 0   # still no hits — re-fetched
 
-    def test_patch_invalidates_related_keys(self, caching_client, alice_id):
+    def test_movement_invalidates_related_keys(self, caching_client, alice_id):
         # Cache the profile
         caching_client.get(f"/accounts/{alice_id}/profile")   # miss, now cached
         assert caching_client.cache.active_size() == 1
 
-        # PATCH triggers invalidation
-        caching_client.patch(f"/accounts/{alice_id}/balance", {"balance": 1500.0})
+        # A movement triggers invalidation
+        caching_client.post(
+            f"/accounts/{alice_id}/movements", {"amount": -500.0, "operation_id": "op"})
         assert caching_client.cache.active_size() == 0
 
     def test_invalidate_explicit(self, caching_client, alice_id):
@@ -352,7 +354,8 @@ class TestBankingCacheRules:
 
         assert balance() == 2_000.0
         account_svc.handle(ServiceRequest(
-            "PATCH", f"/accounts/{alice_id}/balance", body={"balance": 2_500.0}
+            "POST", f"/accounts/{alice_id}/movements",
+            body={"amount": 500.0, "operation_id": "op"}
         ))
         assert balance() == 2_500.0
 
@@ -416,7 +419,7 @@ class TestCachePerformance:
         assert caching.stats.misses == 1      # only the first miss
 
     def test_transfer_never_relies_on_the_cache(self, base_client, cache, alice_id, bob_id):
-        """A transfer decides on money: all four calls must reach the service."""
+        """A transfer decides on money: every call must reach the service."""
         caching = CachingServiceClient(base_client, cache)
         for account_id in (alice_id, bob_id):
             caching.get(f"/accounts/{account_id}/profile")
@@ -427,7 +430,7 @@ class TestCachePerformance:
             body={"from_account_id": alice_id, "to_account_id": bob_id, "amount": 300.0}
         ))
         assert response.status_code == 200
-        assert base_client.call_count == calls_before + 4
+        assert base_client.call_count == calls_before + 3
         assert caching.stats.hits == 0
 
 

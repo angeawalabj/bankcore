@@ -73,7 +73,7 @@ class ServiceClient:
         client = ServiceClient("account-service", handler=account_service.handle)
         response = client.get("/accounts/ACC-001")
         response = client.post("/accounts", {"owner_name": "Alice", ...})
-        response = client.patch("/accounts/ACC-001/balance", {"balance": 900.0})
+        response = client.delete("/accounts/ACC-001")
     """
 
     def __init__(self, service_name: str, handler: RequestHandler) -> None:

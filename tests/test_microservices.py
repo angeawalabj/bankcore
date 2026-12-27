@@ -251,21 +251,28 @@ class TestAccountService:
         assert resp.body["count"] == 1
         assert resp.body["accounts"][0]["account_type"] == "savings"
 
-    def test_update_balance(self, account_svc, alice_id):
-        resp = account_svc.handle(ServiceRequest(
-            "PATCH", f"/accounts/{alice_id}/balance",
-            body={"balance": 1_500.0}
-        ))
-        assert resp.status_code == 200
-        assert resp.body["balance"] == 1_500.0
+    def test_movements_change_the_balance(self, account_svc, alice_id):
+        for amount, balance in ((-500.0, 1_500.0), (200.0, 1_700.0)):
+            resp = account_svc.handle(ServiceRequest(
+                "POST", f"/accounts/{alice_id}/movements",
+                body={"amount": amount, "operation_id": f"op{amount}"}
+            ))
+            assert resp.status_code == 200
+            assert resp.body["balance"] == balance
 
-    def test_update_balance_below_minimum_fails(self, account_svc, alice_id):
+    def test_debit_below_minimum_fails(self, account_svc, alice_id):
         resp = account_svc.handle(ServiceRequest(
-            "PATCH", f"/accounts/{alice_id}/balance",
-            body={"balance": -500.0}   # below min_possible_balance=0 for current
+            "POST", f"/accounts/{alice_id}/movements",
+            body={"amount": -2_000.01, "operation_id": "op"}
         ))
         assert resp.status_code == 422
-        assert resp.body["code"] == "BALANCE_BELOW_MINIMUM"
+        assert resp.body["code"] == "INSUFFICIENT_FUNDS"
+
+    def test_nobody_can_dictate_a_balance(self, account_svc, alice_id):
+        resp = account_svc.handle(ServiceRequest(
+            "PATCH", f"/accounts/{alice_id}/balance", body={"balance": 1_000_000.0}
+        ))
+        assert resp.status_code == 404
 
     def test_create_invalid_type_returns_422(self, account_svc):
         resp = account_svc.handle(ServiceRequest(
@@ -359,8 +366,8 @@ class TestInterServiceCommunication:
             body={"from_account_id": alice_id, "to_account_id": bob_id, "amount": 500.0}
         ))
         calls_after = tx_svc.account_client.call_count
-        # Should have called: GET alice, GET bob, PATCH alice, PATCH bob = 4 calls
-        assert calls_after - calls_before == 4
+        # Can Bob receive money? Debit Alice. Credit Bob.
+        assert calls_after - calls_before == 3
 
     def test_successful_transfer(self, tx_svc, account_svc, alice_id, bob_id):
         resp = tx_svc.handle(ServiceRequest(
@@ -537,8 +544,8 @@ class TestRulesSurviveTheSplit:
         assert self._account(account_svc, alice_id)["balance"] == 2_000.0
 
         patched = account_svc.handle(ServiceRequest(
-            "PATCH", f"/accounts/{closed}/balance", body={"balance": 10.0}))
-        assert patched.status_code == 422
+            "POST", f"/accounts/{closed}/movements", body={"amount": 10.0, "operation_id": "op"}))
+        assert patched.body["code"] == "ACCOUNT_CLOSED"
 
         listed = account_svc.handle(ServiceRequest("GET", "/accounts")).body["accounts"]
         assert closed not in [a["account_id"] for a in listed]

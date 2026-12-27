@@ -166,6 +166,31 @@ class SQLiteAccountRepository(AccountRepositoryPort):
             (account_id,),
         ).fetchone() is not None
 
+    def find_operation(self, operation_id: str) -> Optional[dict]:
+        row = self._conn.execute(
+            "SELECT operation_id, account_id, amount, status "
+            "FROM operation WHERE operation_id = ?", (operation_id,)
+        ).fetchone()
+        return dict(row) if row else None
+
+    def save_with_operation(self, account, operation: dict) -> None:
+        """
+        Save the account and the movement that changed it in one
+        transaction. Apart, a crash in between could apply it twice.
+        """
+        self.begin_transaction()
+        try:
+            self.save(account)
+            self._conn.execute("""
+                INSERT INTO operation (operation_id, account_id, amount, status)
+                VALUES (:operation_id, :account_id, :amount, :status)
+                ON CONFLICT(operation_id) DO UPDATE SET status = excluded.status
+            """, operation)
+        except Exception:
+            self.rollback()
+            raise
+        self.commit()
+
     # ------------------------------------------------------------------
     # Transaction history sync
     # ------------------------------------------------------------------

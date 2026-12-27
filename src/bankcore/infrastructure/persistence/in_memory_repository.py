@@ -36,6 +36,7 @@ class InMemoryAccountRepository(AccountRepositoryPort):
     def __init__(self) -> None:
         self._store: dict[str, object] = {}
         self._closed: set[str] = set()   # kept in the store, but no longer listed
+        self._operations: dict[str, dict] = {}   # movements already handled (Day 23)
 
     def save(self, account) -> None:
         """Insert or update an account by its ID."""
@@ -67,6 +68,15 @@ class InMemoryAccountRepository(AccountRepositoryPort):
 
     def is_closed(self, account_id: str) -> bool:
         return account_id in self._closed
+
+    def find_operation(self, operation_id: str) -> Optional[dict]:
+        found = self._operations.get(operation_id)
+        return dict(found) if found else None
+
+    def save_with_operation(self, account, operation: dict) -> None:
+        """Keep the account and the movement that changed it, together."""
+        self.save(account)
+        self._operations[operation["operation_id"]] = dict(operation)
 
     def find(self, spec=None, page: int = 1, page_size: int = 20):
         """
@@ -108,6 +118,7 @@ class InMemoryAccountRepository(AccountRepositoryPort):
         """Remove all accounts. For testing only."""
         self._store.clear()
         self._closed.clear()
+        self._operations.clear()
 
     def __len__(self) -> int:
         return len(self._store)

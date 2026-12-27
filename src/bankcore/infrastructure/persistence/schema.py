@@ -126,6 +126,20 @@ CREATE TABLE IF NOT EXISTS fee_record (
 );
 
 -- ------------------------------------------------------------
+-- Operation: movements already handled, so none is applied twice (Day 23)
+--   APPLIED : the money moved
+--   REVERSED: it moved, then moved back
+--   VOID    : cancelled before it ever arrived
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS operation (
+    operation_id TEXT PRIMARY KEY,
+    account_id   TEXT NOT NULL REFERENCES account(account_id),
+    amount       REAL NOT NULL,
+    status       TEXT NOT NULL CHECK (status IN ('APPLIED', 'REVERSED', 'VOID')),
+    created_at   TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- ------------------------------------------------------------
 -- Indexes: optimized for the most common query patterns
 -- ------------------------------------------------------------
 

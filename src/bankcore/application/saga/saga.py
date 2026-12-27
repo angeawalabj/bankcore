@@ -10,16 +10,16 @@ Design decisions:
   - Orchestration (not choreography): SagaOrchestrator directs all steps
   - Each step has execute() and compensate() — compensation is always defined
   - Saga state is tracked: PENDING → RUNNING → COMPLETED/COMPENSATING/...
-  - Idempotent steps: execute() called twice = same result (safe retry)
+  - Movements carry a number: repeating one never applies it twice
+  - A step without an answer is compensated too: it may have taken place
   - Steps are pure functions: no global state, fully testable in isolation
 
 Connection to Day 16 (Microservices):
   Each step calls a service through ServiceClient.
   The saga coordinates between services without coupling them.
 
-Connection to Day 18 (MessageBus):
-  Saga publishes events at each state transition.
-  External observers (audit, monitoring) react to saga events.
+Limit: the log lives in memory. If the program stops halfway, nobody
+remembers that something was left to undo.
 """
 
 from __future__ import annotations
@@ -29,6 +29,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum, auto
 from typing import Any, Optional
+
+from bankcore.domain.amounts import is_positive_amount
 
 
 # ---------------------------------------------------------------------------
@@ -56,14 +58,15 @@ class StepResult:
     data:       dict = field(default_factory=dict)
     error:      str  = ""
     duration_ms: float = 0.0
+    uncertain:  bool = False   # no answer: the step may have taken place
 
     @classmethod
     def ok(cls, step_name: str, **data) -> "StepResult":
         return cls(success=True, step_name=step_name, data=data)
 
     @classmethod
-    def fail(cls, step_name: str, error: str) -> "StepResult":
-        return cls(success=False, step_name=step_name, error=error)
+    def fail(cls, step_name: str, error: str, uncertain: bool = False) -> "StepResult":
+        return cls(success=False, step_name=step_name, error=error, uncertain=uncertain)
 
 
 # ---------------------------------------------------------------------------
@@ -93,7 +96,8 @@ class SagaStep(ABC):
     @abstractmethod
     def compensate(self, context: dict) -> StepResult:
         """
-        Undo this step's effects.
+        Undo this step's effects. Also called for a step that gave no
+        answer: it must do nothing if the step never took place.
         context: same dict as execute() — contains step outputs needed for undo.
         Must not raise — return StepResult.fail() instead.
         """
@@ -134,7 +138,7 @@ class SagaOrchestrator:
 
     def __init__(self, name: str) -> None:
         self.name       = name
-        self.saga_id    = str(uuid.uuid4())[:8].upper()
+        self.saga_id    = uuid.uuid4().hex.upper()
         self._steps:    list[SagaStep] = []
         self._status    = SagaStatus.PENDING
         self._log:      list[SagaEvent] = []
@@ -149,8 +153,11 @@ class SagaOrchestrator:
         """
         Execute all steps in order.
         On failure: compensate completed steps in reverse order.
+        One saga is one business operation: it can only run once.
         """
         import time
+        if self._status is not SagaStatus.PENDING:
+            raise RuntimeError(f"Saga {self.saga_id} has already run ({self._status.name}).")
         self._context = dict(initial_context or {})
         self._context["saga_id"] = self.saga_id
         self._status  = SagaStatus.RUNNING
@@ -170,7 +177,7 @@ class SagaOrchestrator:
                 result = step.execute(self._context)
                 result.duration_ms = (time.monotonic() - step_start) * 1000
             except Exception as exc:
-                result = StepResult.fail(step.name, str(exc))
+                result = StepResult.fail(step.name, str(exc), uncertain=True)
                 result.duration_ms = (time.monotonic() - step_start) * 1000
 
             if result.success:
@@ -204,7 +211,10 @@ class SagaOrchestrator:
                         details={"failed_step": failed_step.name})
 
         compensation_failed = False
-        for step in reversed(self._completed_steps):
+        to_undo = list(self._completed_steps)
+        if failed_result.uncertain:
+            to_undo.append(failed_step)
+        for step in reversed(to_undo):
             self._log_event("compensation_started", step.name)
             try:
                 comp_result = step.compensate(self._context)
@@ -217,6 +227,9 @@ class SagaOrchestrator:
                 self._log_event("compensation_failed", step.name,
                                 details={"error": comp_result.error})
                 compensation_failed = True
+                # Stop here. Going on could refund Alice while Bob still
+                # has the money: a human must look at the log first.
+                break
 
         self._status = SagaStatus.FAILED if compensation_failed else SagaStatus.COMPENSATED
         self._log_event("saga_ended",
@@ -287,6 +300,38 @@ class SagaResult:
 # Concrete Steps for International Transfer Saga
 # ---------------------------------------------------------------------------
 
+def _post_to(account_service):
+    from bankcore.services.shared.service_client import ServiceRequest
+    return lambda path, body: account_service.handle(ServiceRequest("POST", path, body=body))
+
+
+def _operation_id(context: dict, kind: str) -> str:
+    """Same number for a step, its repetitions and its compensation."""
+    return f"{context.setdefault('saga_id', uuid.uuid4().hex)}-{kind}"
+
+
+def _movement(step: SagaStep, service, account_id: str, amount: float,
+              context: dict, kind: str, prefix: str) -> StepResult:
+    from bankcore.services.shared.movements import is_uncertain, move
+    response = move(_post_to(service), account_id, amount,
+                    _operation_id(context, kind), f"Transfer {context['saga_id']}")
+    if not response.ok:
+        return StepResult.fail(step.name, response.body.get("error", "No answer."),
+                               uncertain=is_uncertain(response))
+    return StepResult.ok(step.name, **{
+        f"{kind}ed_amount": abs(amount),
+        f"{prefix}_balance_after": response.body["balance"],
+    })
+
+
+def _reversal(step: SagaStep, service, account_id: str, context: dict, kind: str) -> StepResult:
+    from bankcore.services.shared.movements import reverse
+    response = reverse(_post_to(service), account_id, _operation_id(context, kind))
+    if not response.ok:
+        return StepResult.fail(step.name, f"Compensation failed: {response.body.get('error')}")
+    return StepResult.ok(step.name, balance_after=response.body["balance"])
+
+
 class DebitSourceStep(SagaStep):
     """
     Step 1: Debit the source account.
@@ -301,52 +346,17 @@ class DebitSourceStep(SagaStep):
         return "DebitSource"
 
     def execute(self, context: dict) -> StepResult:
-        from bankcore.services.shared.service_client import ServiceRequest
-        from_id = context.get("from_account_id", "")
         amount  = context.get("amount", 0)
-
-        # Get current balance
-        get_resp = self._svc.handle(ServiceRequest("GET", f"/accounts/{from_id}"))
-        if not get_resp.ok:
-            return StepResult.fail(self.name, f"Account {from_id} not found.")
-
-        balance     = get_resp.body.get("balance", 0)
-        min_balance = get_resp.body.get("min_possible_balance", 0)
-
-        if balance - amount < min_balance:
-            return StepResult.fail(
-                self.name,
-                f"Insufficient funds: {balance:.2f} - {amount:.2f} < {min_balance:.2f}",
-            )
-
-        new_balance = balance - amount
-        patch_resp  = self._svc.handle(ServiceRequest(
-            "PATCH", f"/accounts/{from_id}/balance",
-            body={"balance": new_balance},
-        ))
-        if not patch_resp.ok:
-            return StepResult.fail(self.name, "Failed to debit source account.")
-
-        return StepResult.ok(
-            self.name,
-            debited_amount=amount,
-            source_balance_before=balance,
-            source_balance_after=new_balance,
-        )
+        from_id = context.get("from_account_id", "")
+        if not is_positive_amount(amount):
+            return StepResult.fail(self.name, f"Amount must be positive, got {amount}.")
+        if from_id == context.get("to_account_id"):
+            return StepResult.fail(self.name, "Source and destination accounts must differ.")
+        return _movement(self, self._svc, from_id, -amount, context, "debit", "source")
 
     def compensate(self, context: dict) -> StepResult:
-        """Restore the debited amount."""
-        from bankcore.services.shared.service_client import ServiceRequest
-        from_id             = context.get("from_account_id", "")
-        balance_before      = context.get("source_balance_before", 0)
-
-        patch_resp = self._svc.handle(ServiceRequest(
-            "PATCH", f"/accounts/{from_id}/balance",
-            body={"balance": balance_before},
-        ))
-        if not patch_resp.ok:
-            return StepResult.fail(self.name, "Compensation failed: could not restore balance.")
-        return StepResult.ok(self.name, restored_balance=balance_before)
+        """Give back the amount — not the old balance."""
+        return _reversal(self, self._svc, context.get("from_account_id", ""), context, "debit")
 
 
 class ConvertCurrencyStep(SagaStep):
@@ -417,44 +427,13 @@ class CreditDestinationStep(SagaStep):
         return "CreditDestination"
 
     def execute(self, context: dict) -> StepResult:
-        from bankcore.services.shared.service_client import ServiceRequest
-        to_id   = context.get("to_account_id", "")
-        amount  = context.get("converted_amount", context.get("amount", 0))
-
-        get_resp = self._svc.handle(ServiceRequest("GET", f"/accounts/{to_id}"))
-        if not get_resp.ok:
-            return StepResult.fail(self.name, f"Account {to_id} not found.")
-
-        current     = get_resp.body.get("balance", 0)
-        new_balance = current + amount
-
-        patch_resp = self._svc.handle(ServiceRequest(
-            "PATCH", f"/accounts/{to_id}/balance",
-            body={"balance": new_balance},
-        ))
-        if not patch_resp.ok:
-            return StepResult.fail(self.name, "Failed to credit destination account.")
-
-        return StepResult.ok(
-            self.name,
-            credited_amount=amount,
-            dest_balance_before=current,
-            dest_balance_after=new_balance,
-        )
+        amount = context.get("converted_amount", context.get("amount", 0))
+        return _movement(self, self._svc, context.get("to_account_id", ""),
+                         amount, context, "credit", "dest")
 
     def compensate(self, context: dict) -> StepResult:
-        """Reverse the credit."""
-        from bankcore.services.shared.service_client import ServiceRequest
-        to_id           = context.get("to_account_id", "")
-        balance_before  = context.get("dest_balance_before", 0)
-
-        patch_resp = self._svc.handle(ServiceRequest(
-            "PATCH", f"/accounts/{to_id}/balance",
-            body={"balance": balance_before},
-        ))
-        if not patch_resp.ok:
-            return StepResult.fail(self.name, "Compensation failed: could not reverse credit.")
-        return StepResult.ok(self.name, restored_balance=balance_before)
+        """Take the credited amount back."""
+        return _reversal(self, self._svc, context.get("to_account_id", ""), context, "credit")
 
 
 class NotifyStep(SagaStep):

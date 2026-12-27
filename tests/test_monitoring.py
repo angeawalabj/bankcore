@@ -637,9 +637,9 @@ class TestServicesNoteTheirRequests:
         accounts, client, transfers, ids = bank
         number = self.transfer(transfers, ids, 100).headers["X-Trace-ID"]
         story = assemble(number, transfers.observer.tracer, client.tracer, accounts.observer.tracer)
-        assert story.span_count() == 9          # the transfer, 4 calls, 4 answers
+        assert story.span_count() == 7          # the transfer, 3 calls, 3 answers
         assert story.root_span.operation == "POST /transfers"
-        assert [len(l) - len(l.lstrip()) for l in story.tree().splitlines()] == [0] + [3, 6] * 4
+        assert [len(l) - len(l.lstrip()) for l in story.tree().splitlines()] == [0] + [3, 6] * 3
 
     def test_caller_number_is_continued_unless_suspicious(self, bank):
         *_, transfers, ids = bank

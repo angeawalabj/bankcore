@@ -14,7 +14,8 @@ Routes:
   GET  /accounts            → list accounts
   GET  /accounts/{id}       → get account by ID
   POST /accounts            → create account
-  PATCH /accounts/{id}/balance → update balance
+  POST /accounts/{id}/movements → debit or credit an amount
+  POST /accounts/{id}/reversals → undo a movement
 """
 
 import json

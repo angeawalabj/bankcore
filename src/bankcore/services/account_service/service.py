@@ -18,7 +18,8 @@ API surface (simulated HTTP):
   GET    /accounts/{id}     → get one account
   GET    /accounts/{id}/profile → who and what kind, never the balance (cacheable)
   POST   /accounts          → create account
-  PATCH  /accounts/{id}/balance → update balance (called by TransactionService)
+  POST   /accounts/{id}/movements → debit or credit an amount
+  POST   /accounts/{id}/reversals → undo a movement, if it ever happened
   DELETE /accounts/{id}     → close account
 
 Microservices rule: AccountService has its own data store.
@@ -27,6 +28,8 @@ TransactionService calls AccountService.
 """
 
 from __future__ import annotations
+import re
+import threading
 from typing import Optional
 
 from bankcore.services.shared.observer import RequestObserver
@@ -40,6 +43,7 @@ from bankcore.application.specifications import OwnerSpec, TypeSpec
 from bankcore.domain.amounts import is_valid_balance
 from bankcore.protocols import FakeConfig, SpyAlertSystem
 from bankcore.container import BankContainer
+from bankcore.transaction_history import TransactionHistory
 
 
 class AccountService:
@@ -60,6 +64,7 @@ class AccountService:
 
     def __init__(self, repository=None, config=None) -> None:
         self.observer = RequestObserver(self.SERVICE_NAME)
+        self._lock = threading.Lock()
         self._container = BankContainer.build(
             config=config or FakeConfig(),
             alert_system=SpyAlertSystem(),
@@ -90,7 +95,7 @@ class AccountService:
             return self._get_profile(account_id)
 
         # GET /accounts/{id}
-        if method == "GET" and path.startswith("/accounts/") and "/balance" not in path:
+        if method == "GET" and re.fullmatch(r"/accounts/[^/]+", path):
             account_id = path.split("/accounts/")[1]
             return self._get_account(account_id)
 
@@ -98,15 +103,18 @@ class AccountService:
         if method == "POST" and path == "/accounts":
             return self._create_account(request)
 
-        # PATCH /accounts/{id}/balance
-        if method == "PATCH" and path.endswith("/balance"):
-            account_id = path.split("/accounts/")[1].replace("/balance", "")
-            return self._update_balance(account_id, request)
+        # POST /accounts/{id}/movements and /reversals
+        match = re.fullmatch(r"/accounts/([^/]+)/(movements|reversals)", path)
+        if method == "POST" and match:
+            action = self._move if match.group(2) == "movements" else self._reverse
+            with self._lock:   # read, check and write without interruption
+                return action(match.group(1), request.body)
 
         # DELETE /accounts/{id}
-        if method == "DELETE" and path.startswith("/accounts/"):
+        if method == "DELETE" and re.fullmatch(r"/accounts/[^/]+", path):
             account_id = path.split("/accounts/")[1]
-            return self._close_account(account_id)
+            with self._lock:
+                return self._close_account(account_id)
 
         return ServiceResponse(404, {"error": f"Route not found: {method} {path}"})
 
@@ -177,51 +185,136 @@ class AccountService:
             return ServiceResponse(201, result.data)
         return ServiceResponse(422, {"error": result.error, "code": result.error_code})
 
-    def _update_balance(self, account_id: str, request: ServiceRequest) -> ServiceResponse:
+    def _move(self, account_id: str, body: dict) -> ServiceResponse:
         """
-        Called by TransactionService after a successful transaction.
-        Updates the account balance to the new value.
+        Debit (amount < 0) or credit (amount > 0) an account.
 
-        Note: this is a simplified approach for Day 16.
-        Day 18 (Message Queue) will use events instead of direct PATCH calls.
+        The caller says how much, never what the balance becomes: only this
+        service knows it, and only this service applies the account's rules.
+        operation_id makes the request safe to repeat: the same movement is
+        never applied twice.
         """
+        amount, operation_id = body.get("amount"), body.get("operation_id")
+        if not isinstance(amount, (int, float)) or not is_valid_balance(amount) or amount == 0:
+            return self._refuse("VALIDATION_ERROR", f"Amount must be a non-zero number, got {amount}.")
+        if not isinstance(operation_id, str) or not operation_id:
+            return self._refuse("VALIDATION_ERROR", "operation_id is required.")
+
         account = self._repo.find_by_id(account_id)
         if account is None:
-            return ServiceResponse(404, {"error": f"Account {account_id} not found."})
+            return self._account_not_found(account_id)
+
+        known = self._repo.find_operation(operation_id)
+        if known is not None:
+            if known["status"] == "VOID":
+                return self._refuse("OPERATION_CANCELLED",
+                                    f"Operation {operation_id} was cancelled.")
+            if (known["account_id"], known["amount"]) != (account_id, amount):
+                return self._refuse("OPERATION_MISMATCH",
+                                    f"Operation {operation_id} was used for another movement.")
+            if known["status"] == "REVERSED":
+                return self._refuse("OPERATION_CANCELLED",
+                                    f"Operation {operation_id} was reversed.")
+            return self._moved(account, applied=False)
 
         if self._repo.is_closed(account_id):
-            return ServiceResponse(422, {
-                "error": f"Account {account_id} is closed.",
-                "code":  "ACCOUNT_CLOSED",
+            return self._refuse("ACCOUNT_CLOSED", f"Account {account_id} is closed.")
+        if amount < 0:
+            refusal = self._refuse_debit(account, -amount)
+            if refusal:
+                return refusal
+
+        self._apply(account, operation_id, amount, "APPLIED",
+                    body.get("description") or ("Credit" if amount > 0 else "Debit"), amount)
+        return self._moved(account, applied=True)
+
+    def _reverse(self, account_id: str, body: dict) -> ServiceResponse:
+        """
+        Undo a movement with the opposite movement — never by putting an
+        old balance back, which would erase whatever happened since.
+
+        The caller may not know whether the movement took place. If it did
+        not, it is marked as cancelled, and refused should it arrive late.
+        """
+        operation_id = body.get("operation_id")
+        if not isinstance(operation_id, str) or not operation_id:
+            return self._refuse("VALIDATION_ERROR", "operation_id is required.")
+        account = self._repo.find_by_id(account_id)
+        if account is None:
+            return self._account_not_found(account_id)
+
+        known = self._repo.find_operation(operation_id)
+        if known is None:
+            self._repo.save_with_operation(account, {
+                "operation_id": operation_id, "account_id": account_id,
+                "amount": 0.0, "status": "VOID",
             })
+            return self._moved(account, applied=False)
+        if known["account_id"] != account_id:
+            return self._refuse("OPERATION_MISMATCH",
+                                f"Operation {operation_id} belongs to another account.")
+        if known["status"] != "APPLIED":
+            return self._moved(account, applied=False)   # already undone
 
-        new_balance = request.body.get("balance")
-        if new_balance is None:
-            return ServiceResponse(422, {"error": "Missing 'balance' field."})
-        if not is_valid_balance(new_balance):
-            return ServiceResponse(422, {
-                "error": f"Balance must be a number, got {new_balance}.",
-                "code":  "VALIDATION_ERROR",
+        if self._repo.is_closed(account_id):
+            return self._refuse("ACCOUNT_CLOSED", f"Account {account_id} is closed.")
+        if account.balance - known["amount"] < account.min_possible_balance:
+            return self._insufficient_funds(account, known["amount"])
+
+        self._apply(account, operation_id, known["amount"], "REVERSED",
+                    f"Reversal of {operation_id}", -known["amount"])
+        return self._moved(account, applied=True)
+
+    def _apply(self, account, operation_id: str, amount: float, status: str,
+               description: str, change: float) -> None:
+        before = account._balance, account._history
+        account._history = TransactionHistory.from_records(list(before[1]._records))
+        account._balance += change
+        account._record(description, change)
+        try:
+            self._repo.save_with_operation(account, {
+                "operation_id": operation_id, "account_id": account.account_id,
+                "amount": amount, "status": status,
             })
+        except Exception:
+            account._balance, account._history = before
+            raise
 
-        # Validate against account constraints
-        if new_balance < account.min_possible_balance:
-            return ServiceResponse(422, {
-                "error": (
-                    f"Balance {new_balance:.2f} below minimum "
-                    f"{account.min_possible_balance:.2f}."
-                ),
-                "code": "BALANCE_BELOW_MINIMUM",
-            })
+    def _refuse_debit(self, account, amount: float) -> Optional[ServiceResponse]:
+        if account.balance - amount < account.min_possible_balance:
+            return self._insufficient_funds(account, amount)
+        limit = getattr(account, "daily_limit", None)
+        if limit is not None and amount > limit:
+            return self._refuse(
+                "LIMIT_EXCEEDED",
+                f"Amount {amount:.2f} exceeds the account limit of {limit:.2f} EUR.",
+            )
+        return None
 
-        # Apply balance update
-        account._balance = float(new_balance)
-        self._repo.save(account)
+    def _insufficient_funds(self, account, amount: float) -> ServiceResponse:
+        return self._refuse("INSUFFICIENT_FUNDS", (
+            f"Insufficient funds. Balance: {account.balance:.2f}, "
+            f"required: {amount:.2f}, minimum: {account.min_possible_balance:.2f}."
+        ))
 
+    @staticmethod
+    def _refuse(code: str, error: str) -> ServiceResponse:
+        return ServiceResponse(422, {"error": error, "code": code})
+
+    @staticmethod
+    def _account_not_found(account_id: str) -> ServiceResponse:
+        return ServiceResponse(404, {
+            "error": f"Account {account_id} not found.",
+            "code":  "ACCOUNT_NOT_FOUND",
+        })
+
+    @staticmethod
+    def _moved(account, applied: bool) -> ServiceResponse:
+        """applied is False when there was nothing left to do."""
         return ServiceResponse(200, {
-            "account_id": account_id,
+            "account_id": account.account_id,
             "balance":    account.balance,
-            "updated":    True,
+            "applied":    applied,
         })
 
     def _close_account(self, account_id: str) -> ServiceResponse:

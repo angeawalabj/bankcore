@@ -327,7 +327,6 @@ class TestDebitSourceStep:
         step    = DebitSourceStep(account_svc)
         context = {"from_account_id": alice_id, "amount": 300.0}
         step.execute(context)
-        context["source_balance_before"] = 2_000.0
         step.compensate(context)
 
         resp = account_svc.handle(ServiceRequest("GET", f"/accounts/{alice_id}"))
@@ -393,7 +392,6 @@ class TestCreditDestinationStep:
         step    = CreditDestinationStep(account_svc)
         context = {"to_account_id": bob_id, "converted_amount": 200.0}
         step.execute(context)
-        context["dest_balance_before"] = 500.0
         step.compensate(context)
 
         resp = account_svc.handle(ServiceRequest("GET", f"/accounts/{bob_id}"))

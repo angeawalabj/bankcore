@@ -155,7 +155,8 @@ class TestBankSurvivesARestart:
         process, url = accounts
         alice = open_account(url, "Alice", 500)
         bob = open_account(url, "Bob", 0)
-        call("PATCH", f"{url}/accounts/{alice}/balance", {"balance": 420.0})
+        movement = {"amount": -80.0, "operation_id": "op-1"}
+        call("POST", f"{url}/accounts/{alice}/movements", movement)
         assert call("DELETE", f"{url}/accounts/{bob}")[0] == 200
         process.send_signal(signal.SIGTERM)
         process.wait(timeout=5)
@@ -163,6 +164,9 @@ class TestBankSurvivesARestart:
         _, url = launcher.start("account-service")
         assert call("GET", f"{url}/accounts/{alice}")[1]["balance"] == 420.0
         assert call("GET", f"{url}/accounts/{bob}")[1]["status"] == "CLOSED"
+        # The number of the movement is remembered too
+        again = call("POST", f"{url}/accounts/{alice}/movements", movement)[1]
+        assert (again["applied"], again["balance"]) == (False, 420.0)
         assert call("GET", f"{url}/accounts")[1]["count"] == 1
 
 
@@ -184,7 +188,7 @@ class TestObservability:
         transfer = next(l for l in outputs[0].splitlines() if "POST /transfers" in l)
         number = re.search(r"trace=(\S+)", transfer).group(1)
         assert number != "-"
-        assert outputs[1].count(f"trace={number} ") == 4
+        assert outputs[1].count(f"trace={number} ") == 3
 
 
 class TestRequests:
